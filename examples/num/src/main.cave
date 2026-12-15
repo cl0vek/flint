@@ -1,0 +1,176 @@
+// num: small integer utilities. An example of subcommands, each with its
+// own options and positionals, and of global options.
+//
+//     num sum 1 2 3
+//     num sum -- -5 10            (or just: num sum -5 10)
+//     num -v sum 1 2 3
+//     num range 1 10 --step 3
+//     num --separator , range 5 1 --step=-2
+//     num max 3 -8 12
+//     num range --help
+
+use flint::Spec
+use flint::Matches
+use flint::Error
+
+fn spec() -> Spec {
+    var s = flint::new_spec("num", "Small integer utilities.", "0.1.0")
+    flint::counter(&mut s, "verbose", 'v', "Explain the result; give twice to also list the inputs")
+    flint::option_default(&mut s, "separator", 0, "TEXT", " ", "What to print between numbers")
+
+    flint::command(&mut s, "sum", "Add numbers")
+    flint::rest(&mut s, "number", "The numbers to add")
+
+    flint::command(&mut s, "max", "Print the largest number")
+    flint::rest_required(&mut s, "number", "The numbers to compare")
+
+    flint::command(&mut s, "range", "Count from one number to another")
+    flint::option_default(&mut s, "step", 's', "N", "1", "The distance between numbers; negative to count down")
+    flint::positional(&mut s, "from", "The first number")
+    flint::positional(&mut s, "to", "The last number, included when the step lands on it")
+    return s
+}
+
+fn report(s: &Spec, e: &Error) -> i32 {
+    var msg: bytes = seq_new()
+    flint::render_error(s, e, &mut msg)
+    let w = fs::write_all(2, &msg)
+    return flint::exit_status(e)
+}
+
+fn fail(text: &str) -> i32 {
+    let w = fs::write_str(2, text)
+    return 1
+}
+
+// The inputs of `sum` and `max` stay small enough that adding a thousand of
+// them cannot overflow an `i64`.
+fn limit() -> i64 {
+    return 1000000000000000
+}
+
+fn sum(s: &Spec, m: &Matches) -> i32 {
+    let n = flint::values_len(m, "number")
+    if n > 1000 {
+        return fail("num: at most 1000 numbers\n")
+    }
+    var total: i64 = 0
+    var out: bytes = seq_new()
+    for i in 0..n {
+        match flint::value_at_i64(m, "number", i, -limit(), limit()) {
+            Ok(v) => { total += v }
+            Err(e) => { return report(s, &e) }
+        }
+        if flint::count(m, "verbose") >= 2 {
+            if i > 0 {
+                let sep = flint::value(m, "separator", &mut out)
+            }
+            let found = flint::value_at(m, "number", i, &mut out)
+        }
+    }
+    if flint::count(m, "verbose") >= 2 && n > 0 {
+        push(out, '\n')
+    }
+    if flint::present(m, "verbose") {
+        std::append_str(&mut out, "sum of ")
+        std::append_i64_decimal(&mut out, n as i64)
+        std::append_str(&mut out, " numbers: ")
+    }
+    std::append_i64_decimal(&mut out, total)
+    push(out, '\n')
+    let w = fs::write_all(1, &out)
+    return 0
+}
+
+fn max(s: &Spec, m: &Matches) -> i32 {
+    var best: i64 = -limit()
+    for i in 0..flint::values_len(m, "number") {
+        match flint::value_at_i64(m, "number", i, -limit(), limit()) {
+            Ok(v) => {
+                if v > best {
+                    best = v
+                }
+            }
+            Err(e) => { return report(s, &e) }
+        }
+    }
+    var out: bytes = seq_new()
+    if flint::present(m, "verbose") {
+        std::append_str(&mut out, "largest: ")
+    }
+    std::append_i64_decimal(&mut out, best)
+    push(out, '\n')
+    let w = fs::write_all(1, &out)
+    return 0
+}
+
+fn range(s: &Spec, m: &Matches) -> i32 {
+    var from: i64 = 0
+    var to: i64 = 0
+    var step: i64 = 0
+    match flint::value_i64(m, "from", -1000000, 1000000) {
+        Ok(v) => { from = v }
+        Err(e) => { return report(s, &e) }
+    }
+    match flint::value_i64(m, "to", -1000000, 1000000) {
+        Ok(v) => { to = v }
+        Err(e) => { return report(s, &e) }
+    }
+    match flint::value_i64(m, "step", -1000000, 1000000) {
+        Ok(v) => { step = v }
+        Err(e) => { return report(s, &e) }
+    }
+    if step == 0 {
+        return fail("num: the step must not be 0\n")
+    }
+    var out: bytes = seq_new()
+    var at = from
+    var printed: i64 = 0
+    while (step > 0 && at <= to) || (step < 0 && at >= to) {
+        if printed > 0 {
+            let sep = flint::value(m, "separator", &mut out)
+        }
+        std::append_i64_decimal(&mut out, at)
+        printed += 1
+        at += step
+    }
+    push(out, '\n')
+    if flint::present(m, "verbose") {
+        std::append_i64_decimal(&mut out, printed)
+        std::append_str(&mut out, " numbers\n")
+    }
+    let w = fs::write_all(1, &out)
+    return 0
+}
+
+fn main() -> i32 {
+    let s = spec()
+    match flint::parse_process(&s) {
+        Ok(outcome) => {
+            match outcome {
+                Matched(m) => {
+                    if flint::command_is(&m, "sum") {
+                        return sum(&s, &m)
+                    }
+                    if flint::command_is(&m, "max") {
+                        return max(&s, &m)
+                    }
+                    return range(&s, &m)
+                }
+                Help(command) => {
+                    var out: bytes = seq_new()
+                    flint::render_help(&s, command, &mut out)
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+                Version => {
+                    var out: bytes = seq_new()
+                    flint::render_version(&s, &mut out)
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+            }
+        }
+        Err(e) => { return report(&s, &e) }
+    }
+}

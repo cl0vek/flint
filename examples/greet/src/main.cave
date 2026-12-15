@@ -1,0 +1,93 @@
+// greet: print a greeting. An example of flags, options with defaults,
+// repeated options and positionals.
+//
+//     greet World
+//     greet -s --times 2 World
+//     greet --greeting=Bonjour -a Ada -a Grace World
+//     greet --help
+
+use flint::Spec
+use flint::Matches
+use flint::Error
+
+fn spec() -> Spec {
+    var s = flint::new_spec("greet", "Print a greeting for one or more people.", "1.0.0")
+    flint::flag(&mut s, "shout", 's', "Print in capital letters")
+    flint::option_default(&mut s, "greeting", 'g', "TEXT", "Hello", "The word to greet with")
+    flint::option_default(&mut s, "times", 'n', "N", "1", "How many times to print the greeting, from 1 to 20")
+    flint::option_repeated(&mut s, "also", 'a', "NAME", "Greet this person too; may be given more than once")
+    flint::positional(&mut s, "name", "Who to greet")
+    return s
+}
+
+// Report a command-line error on stderr and return the exit status.
+fn report(s: &Spec, e: &Error) -> i32 {
+    var msg: bytes = seq_new()
+    flint::render_error(s, e, &mut msg)
+    let w = fs::write_all(2, &msg)
+    return flint::exit_status(e)
+}
+
+fn append_line(out: &mut bytes, greeting: &bytes, name: &bytes, shout: bool) {
+    let start = len(out)
+    std::append_bytes(out, greeting)
+    std::append_str(out, ", ")
+    std::append_bytes(out, name)
+    push(out, '!')
+    if shout {
+        for i in start..len(out) {
+            if out[i] >= 'a' && out[i] <= 'z' {
+                out[i] = out[i] - 32
+            }
+        }
+    }
+    push(out, '\n')
+}
+
+fn greet(s: &Spec, m: &Matches) -> i32 {
+    var times: i64 = 0
+    match flint::value_i64(m, "times", 1, 20) {
+        Ok(n) => { times = n }
+        Err(e) => { return report(s, &e) }
+    }
+    var greeting: bytes = seq_new()
+    let has_greeting = flint::value(m, "greeting", &mut greeting)
+    let shout = flint::present(m, "shout")
+    var out: bytes = seq_new()
+    for round in 0..times {
+        var name: bytes = seq_new()
+        let has_name = flint::value(m, "name", &mut name)
+        append_line(&mut out, &greeting, &name, shout)
+        for i in 0..flint::values_len(m, "also") {
+            var other: bytes = seq_new()
+            let has_other = flint::value_at(m, "also", i, &mut other)
+            append_line(&mut out, &greeting, &other, shout)
+        }
+    }
+    let w = fs::write_all(1, &out)
+    return 0
+}
+
+fn main() -> i32 {
+    let s = spec()
+    match flint::parse_process(&s) {
+        Ok(outcome) => {
+            match outcome {
+                Matched(m) => { return greet(&s, &m) }
+                Help(command) => {
+                    var out: bytes = seq_new()
+                    flint::render_help(&s, command, &mut out)
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+                Version => {
+                    var out: bytes = seq_new()
+                    flint::render_version(&s, &mut out)
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+            }
+        }
+        Err(e) => { return report(&s, &e) }
+    }
+}

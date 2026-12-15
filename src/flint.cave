@@ -1,0 +1,1641 @@
+// Flint — a command-line argument parser for Cave.
+//
+// A program describes its command line in a `Spec`, hands the parser a list
+// of arguments, and reads the result out of a `Matches`:
+//
+//     var spec = flint::new_spec("greet", "Print a greeting.", "1.0.0")
+//     flint::flag(&mut spec, "shout", 's', "Print in capitals")
+//     flint::option_default(&mut spec, "times", 'n', "N", "1", "How many times")
+//     flint::positional(&mut spec, "name", "Who to greet")
+//     match flint::parse_process(&spec) {
+//         Ok(outcome) => {
+//             match outcome {
+//                 Matched(m) => { ... flint::present(&m, "shout") ... }
+//                 Help(command) => { ... flint::render_help(&spec, command, &mut out) ... }
+//                 Version => { ... flint::render_version(&spec, &mut out) ... }
+//             }
+//         }
+//         Err(e) => { ... flint::render_error(&spec, &e, &mut out) ... }
+//     }
+//
+// Cave has no closures or methods, so everything is a free function over
+// those two values. The library never prints and never exits: `--help` and
+// `--version` come back as outcomes, mistakes on the command line come back
+// as an `Error`, and the `render_*` functions append text to a buffer the
+// program writes wherever it likes.
+//
+// The conventions, in one place:
+//
+//   - `--name` is a long option and `-n` a short one. Short options cluster:
+//     `-abc` is `-a -b -c`.
+//   - An option that takes a value accepts `--name VALUE`, `--name=VALUE`,
+//     `-n VALUE` and `-nVALUE`. In a cluster the first option that takes a
+//     value takes the rest of the argument, or the next argument if nothing
+//     is left: `-abn 3` and `-abn3`. There is no `-n=VALUE` form: that value
+//     is `=VALUE`.
+//   - A value given as its own argument must not look like an option. An
+//     argument looks like an option when it is at least two bytes long,
+//     starts with `-`, and is not a negative number (below). So
+//     `--name -x` is a missing value, while `--name=-x` and `-n-x` give the
+//     value `-x`, and `--name -` gives the value `-`.
+//   - A lone `-` is a positional. `--` ends option parsing: every later
+//     argument is a positional, whatever it looks like.
+//   - Negative numbers: an argument made of `-`, one or more ASCII digits,
+//     and optionally `.` and one or more digits (`-5`, `-0.25`) is a
+//     positional or a value, not a cluster of options, unless a short option
+//     that is a digit is declared in scope. In that case it is a cluster,
+//     and `--` or `--name=-5` passes the number.
+//   - `--help` and `--version` are always recognised (`--version` only when
+//     the spec has a version). `-h` and `-V` mean the same unless the spec
+//     declares that letter for something else. The first of them met, left
+//     to right, decides the outcome; anything wrong before it is reported
+//     instead.
+//   - With subcommands, the first positional names the command. Options of
+//     the root are global: they are accepted before and after the command
+//     name. A command's own options are accepted only after its name.
+//   - Arguments are bytes. Nothing has to be UTF-8, an argument may be
+//     empty, and there is no length limit beyond memory.
+
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// What is wrong with a `Spec`. It is the payload of `ErrorKind::BadSpec`.
+///   - `EmptyName`: the program name, an option or positional name, a command
+///     name or an option's value name is empty;
+///   - `BadName`: a name holds a byte other than an ASCII letter, a digit,
+///     `-` or `_`, or starts with `-`;
+///   - `BadShort`: a short option is not a printable ASCII character, or is
+///     `-` or `=`;
+///   - `ReservedName`: an option is named `help` or `version`;
+///   - `DuplicateName`: two options or positionals that can appear together
+///     (both on the root, both on one command, or one on each) share a name;
+///   - `DuplicateShort`: the same for a short option;
+///   - `DuplicateCommand`: two commands share a name;
+///   - `RequiredAfterOptional`: a required positional follows an optional one;
+///   - `PositionalAfterRest`: a positional follows a rest positional;
+///   - `PositionalWithCommands`: the root has both positionals and commands;
+///   - `UnknownName`: a typed accessor was asked for a name the spec did not
+///     declare.
+pub enum SpecFault {
+    EmptyName,
+    BadName,
+    BadShort,
+    ReservedName,
+    DuplicateName,
+    DuplicateShort,
+    DuplicateCommand,
+    RequiredAfterOptional,
+    PositionalAfterRest,
+    PositionalWithCommands,
+    UnknownName,
+}
+
+/// What kind of failure an `Error` reports. The fields of `Error` named
+/// below are the ones the kind fills; the others are empty.
+///   - `BadSpec(fault)`: the program's own spec is wrong (`name`: the
+///     offending name);
+///   - `UnknownOption`: an option that was not declared (`name`: as typed,
+///     without any `=value`; `hint`: the nearest declared long option);
+///   - `MissingValue`: an option that takes a value had none (`name`);
+///   - `UnexpectedValue`: `--flag=value` for an option that takes none
+///     (`name`, `value`);
+///   - `MissingOption`: a required option was not given (`name`);
+///   - `MissingPositional`: a required positional was not given (`name`);
+///   - `TooManyPositionals`: a positional nobody declared (`value`);
+///   - `DuplicateOption`: an option that does not repeat was given twice
+///     (`name`: as typed the second time);
+///   - `InvalidNumber`: a value asked for as a number is not one (`name`,
+///     `value`);
+///   - `OutOfRange`: the number is outside the range asked for, or does not
+///     fit in an `i64` (`name`, `value`, `low`, `high`);
+///   - `UnknownCommand`: the command name was not declared (`name`: as
+///     typed; `hint`: the nearest declared command);
+///   - `MissingCommand`: the spec has commands and none was given.
+pub enum ErrorKind {
+    BadSpec(SpecFault),
+    UnknownOption,
+    MissingValue,
+    UnexpectedValue,
+    MissingOption,
+    MissingPositional,
+    TooManyPositionals,
+    DuplicateOption,
+    InvalidNumber,
+    OutOfRange,
+    UnknownCommand,
+    MissingCommand,
+}
+
+/// A failed parse or a failed typed read. Match `kind` to branch on it, or
+/// pass the whole error to `render_error` for a message.
+///   - `kind`: what went wrong;
+///   - `command`: the index of the command being parsed when it went wrong,
+///     -1 for the root;
+///   - `name`: an option with its dashes (`--output`, `-o`), or a positional
+///     or command name without decoration;
+///   - `value`: the offending argument bytes, copied unchanged;
+///   - `hint`: a suggestion (`--verbose`, `build`), or empty when there is
+///     none;
+///   - `low`, `high`: the range asked for, for `OutOfRange`.
+pub struct Error {
+    kind: ErrorKind,
+    command: i32,
+    name: bytes,
+    value: bytes,
+    hint: bytes,
+    low: i64,
+    high: i64,
+}
+
+// One declared option or positional. `command` is -1 for the root, else the
+// index of the command it belongs to.
+struct Arg {
+    command: i32,
+    name: bytes,
+    short: u8,
+    value_name: bytes,
+    fallback: bytes,
+    has_fallback: bool,
+    takes_value: bool,
+    positional: bool,
+    repeated: bool,
+    required: bool,
+    help: bytes,
+}
+
+struct Command {
+    name: bytes,
+    about: bytes,
+}
+
+/// The description of a command line: the program, its options and
+/// positionals, and its commands. Make one with `new_spec` and fill it with
+/// the declaration functions; the fields are for the library's own use.
+pub struct Spec {
+    name: bytes,
+    about: bytes,
+    version: bytes,
+    args: [Arg],
+    commands: [Command],
+}
+
+// The result for one declared option or positional, at the same index as its
+// `Arg` in the spec. `count` is how many times it was given; `values` holds
+// what it was given, or its default while `count` is 0.
+struct Entry {
+    command: i32,
+    positional: bool,
+    name: bytes,
+    count: i32,
+    values: [bytes],
+}
+
+/// The result of a successful parse. Read it with `present`, `count`,
+/// `value`, `value_i64`, `values_len`, `value_at`, `value_at_i64`,
+/// `command_index`, `command_is` and `command_name`; the fields are for the
+/// library's own use.
+pub struct Matches {
+    command: i32,
+    command_name: bytes,
+    entries: [Entry],
+}
+
+/// What `parse` found.
+///   - `Matched(matches)`: an ordinary command line, parsed;
+///   - `Help(command)`: `--help` or `-h` was given. `command` is the index of
+///     the command it was given to, -1 for the root; pass it to `render_help`;
+///   - `Version`: `--version` or `-V` was given; see `render_version`.
+pub enum Outcome {
+    Matched(Matches),
+    Help(i32),
+    Version,
+}
+
+// What handling one option argument leads to: carry on at argument `Go(i)`,
+// or stop with an outcome.
+enum Step {
+    Go(i32),
+    WantHelp,
+    WantVersion,
+}
+
+// The result of reading decimal text.
+enum Number {
+    Exact(i64),
+    Malformed,
+    TooBig,
+}
+
+// ---------------------------------------------------------------------------
+// Declaring a command line
+// ---------------------------------------------------------------------------
+
+/// A spec for the program `name`, with a one-line description `about` and a
+/// version string. An empty `about` leaves the description out of the help
+/// text; an empty `version` turns `--version` and `-V` off.
+pub fn new_spec(name: &str, about: &str, version: &str) -> Spec {
+    return Spec {
+        name: std::bytes_from_str(name),
+        about: std::bytes_from_str(about),
+        version: std::bytes_from_str(version),
+        args: seq_new(),
+        commands: seq_new(),
+    }
+}
+
+fn new_arg(command: i32, name: &str, short: u8, help: &str) -> Arg {
+    return Arg {
+        command: command,
+        name: std::bytes_from_str(name),
+        short: short,
+        value_name: seq_new(),
+        fallback: seq_new(),
+        has_fallback: false,
+        takes_value: false,
+        positional: false,
+        repeated: false,
+        required: false,
+        help: std::bytes_from_str(help),
+    }
+}
+
+/// Start the command `name` (as in `tool build`), described by `about`.
+/// Every option and positional declared after this call belongs to that
+/// command, until the next `command` call; those declared before the first
+/// `command` call belong to the root and its options are global.
+pub fn command(s: &mut Spec, name: &str, about: &str) {
+    push(s.commands, Command { name: std::bytes_from_str(name), about: std::bytes_from_str(about) })
+}
+
+/// Declare the flag `--name`, which takes no value. `short` is its
+/// one-letter form (`'v'` for `-v`), or 0 for none. Giving it more than once
+/// is allowed and changes nothing; read it with `present`.
+pub fn flag(s: &mut Spec, name: &str, short: u8, help: &str) {
+    let owner = len(s.commands) - 1
+    push(s.args, new_arg(owner, name, short, help))
+}
+
+/// Declare the counted flag `--name`: a flag meant to be repeated, as in
+/// `-vvv`. It parses exactly like `flag`; the help text marks it with `...`.
+/// Read it with `count`.
+pub fn counter(s: &mut Spec, name: &str, short: u8, help: &str) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, short, help)
+    a.repeated = true
+    push(s.args, a)
+}
+
+/// Declare the option `--name`, which takes one value and may be left out.
+/// `value_name` is how the help text names the value (`FILE` gives
+/// `--output <FILE>`). Giving it twice is a `DuplicateOption` error.
+pub fn option(s: &mut Spec, name: &str, short: u8, value_name: &str, help: &str) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, short, help)
+    a.takes_value = true
+    a.value_name = std::bytes_from_str(value_name)
+    push(s.args, a)
+}
+
+/// Declare an option like `option` whose value is `fallback` when the
+/// command line does not give it. `present` and `count` still report
+/// whether it was given; `value` returns the fallback.
+pub fn option_default(s: &mut Spec, name: &str, short: u8, value_name: &str, fallback: &str, help: &str) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, short, help)
+    a.takes_value = true
+    a.value_name = std::bytes_from_str(value_name)
+    a.fallback = std::bytes_from_str(fallback)
+    a.has_fallback = true
+    push(s.args, a)
+}
+
+/// Declare an option like `option` that must be given: leaving it out is a
+/// `MissingOption` error.
+pub fn option_required(s: &mut Spec, name: &str, short: u8, value_name: &str, help: &str) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, short, help)
+    a.takes_value = true
+    a.value_name = std::bytes_from_str(value_name)
+    a.required = true
+    push(s.args, a)
+}
+
+/// Declare an option like `option` that may be given any number of times.
+/// Every value is kept, in command-line order; read them with `values_len`
+/// and `value_at`.
+pub fn option_repeated(s: &mut Spec, name: &str, short: u8, value_name: &str, help: &str) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, short, help)
+    a.takes_value = true
+    a.value_name = std::bytes_from_str(value_name)
+    a.repeated = true
+    push(s.args, a)
+}
+
+fn add_positional(s: &mut Spec, name: &str, help: &str, required: bool, repeated: bool) {
+    let owner = len(s.commands) - 1
+    var a = new_arg(owner, name, 0, help)
+    a.takes_value = true
+    a.positional = true
+    a.required = required
+    a.repeated = repeated
+    push(s.args, a)
+}
+
+/// Declare a required positional argument called `name`. Positionals are
+/// filled in declaration order; leaving this one out is a
+/// `MissingPositional` error.
+pub fn positional(s: &mut Spec, name: &str, help: &str) {
+    add_positional(s, name, help, true, false)
+}
+
+/// Declare a positional argument that may be left out. It must come after
+/// every required positional.
+pub fn positional_optional(s: &mut Spec, name: &str, help: &str) {
+    add_positional(s, name, help, false, false)
+}
+
+/// Declare a final positional that takes every remaining positional
+/// argument, none included. Read the list with `values_len` and `value_at`.
+/// Nothing may be declared after it on the same command.
+pub fn rest(s: &mut Spec, name: &str, help: &str) {
+    add_positional(s, name, help, false, true)
+}
+
+/// Declare a rest positional like `rest` that needs at least one argument.
+pub fn rest_required(s: &mut Spec, name: &str, help: &str) {
+    add_positional(s, name, help, true, true)
+}
+
+// ---------------------------------------------------------------------------
+// Checking a spec
+// ---------------------------------------------------------------------------
+
+fn new_error(kind: ErrorKind, command: i32) -> Error {
+    return Error { kind: kind, command: command, name: seq_new(), value: seq_new(), hint: seq_new(), low: 0, high: 0 }
+}
+
+fn bad_spec(fault: SpecFault, command: i32, name: &[u8]) -> Error {
+    var e = new_error(ErrorKind::BadSpec(fault), command)
+    std::append_byte_slice(&mut e.name, name)
+    return e
+}
+
+// A short option with its dash, as `Error.name` holds it.
+fn bad_short(fault: SpecFault, command: i32, short: u8) -> Error {
+    var e = new_error(ErrorKind::BadSpec(fault), command)
+    push(e.name, '-')
+    push(e.name, short)
+    return e
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+// 0 for a well-formed name, 1 for an empty one, 2 for a malformed one.
+fn name_problem(name: &[u8]) -> i32 {
+    if len(name) == 0 {
+        return 1
+    }
+    if name[0] == '-' {
+        return 2
+    }
+    for c in name {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !is_digit(c) && c != '-' && c != '_' {
+            return 2
+        }
+    }
+    return 0
+}
+
+fn check_name(name: &[u8], command: i32) -> Result<bool, Error> {
+    let problem = name_problem(name)
+    if problem == 1 {
+        return Result::Err(bad_spec(SpecFault::EmptyName, command, name))
+    }
+    if problem == 2 {
+        return Result::Err(bad_spec(SpecFault::BadName, command, name))
+    }
+    return Result::Ok(true)
+}
+
+// Whether an argument of command `owner` can appear on a command line that
+// chose `chosen` (-1 while none is chosen): it is global or belongs to it.
+fn in_scope(owner: i32, chosen: i32) -> bool {
+    return owner == -1 || owner == chosen
+}
+
+/// Check a spec, as `parse` does before it reads any argument. Returns
+/// `Ok(true)`, or the first fault in declaration order as an error of kind
+/// `BadSpec`. The time is quadratic in the number of declarations, which a
+/// program fixes when it is written.
+pub fn validate(s: &Spec) -> Result<bool, Error> {
+    if len(s.name) == 0 {
+        return Result::Err(bad_spec(SpecFault::EmptyName, -1, &s.name))
+    }
+    for i in 0..len(s.commands) {
+        let c = &s.commands[i]
+        let named = check_name(&c.name, i)?
+        for j in 0..i {
+            let earlier = &s.commands[j]
+            if std::bytes_eq(&c.name, &earlier.name) {
+                return Result::Err(bad_spec(SpecFault::DuplicateCommand, i, &c.name))
+            }
+        }
+    }
+    // Declarations are grouped by command, the root first, so the positional
+    // rules need only the state of the current group.
+    var group = -1
+    var seen_optional = false
+    var seen_rest = false
+    for i in 0..len(s.args) {
+        let a = &s.args[i]
+        if a.command != group {
+            group = a.command
+            seen_optional = false
+            seen_rest = false
+        }
+        let named = check_name(&a.name, a.command)?
+        if a.positional {
+            if a.command == -1 && len(s.commands) > 0 {
+                return Result::Err(bad_spec(SpecFault::PositionalWithCommands, -1, &a.name))
+            }
+            if seen_rest {
+                return Result::Err(bad_spec(SpecFault::PositionalAfterRest, a.command, &a.name))
+            }
+            if a.required && seen_optional {
+                return Result::Err(bad_spec(SpecFault::RequiredAfterOptional, a.command, &a.name))
+            }
+            if a.repeated {
+                seen_rest = true
+            }
+            if !a.required {
+                seen_optional = true
+            }
+        } else {
+            if std::bytes_eq_str(&a.name, "help") || std::bytes_eq_str(&a.name, "version") {
+                return Result::Err(bad_spec(SpecFault::ReservedName, a.command, &a.name))
+            }
+            if a.short != 0 && (a.short < 33 || a.short > 126 || a.short == '-' || a.short == '=') {
+                return Result::Err(bad_short(SpecFault::BadShort, a.command, a.short))
+            }
+            if a.takes_value && len(a.value_name) == 0 {
+                return Result::Err(bad_spec(SpecFault::EmptyName, a.command, &a.name))
+            }
+        }
+        for j in 0..i {
+            let earlier = &s.args[j]
+            if !in_scope(earlier.command, a.command) {
+                continue
+            }
+            if std::bytes_eq(&a.name, &earlier.name) {
+                return Result::Err(bad_spec(SpecFault::DuplicateName, a.command, &a.name))
+            }
+            if a.short != 0 && a.short == earlier.short {
+                return Result::Err(bad_short(SpecFault::DuplicateShort, a.command, a.short))
+            }
+        }
+    }
+    return Result::Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+// The index of the option `--name` usable with command `chosen`, or -1.
+fn find_long(s: &Spec, chosen: i32, name: &[u8]) -> i32 {
+    for i in 0..len(s.args) {
+        let a = &s.args[i]
+        if !a.positional && in_scope(a.command, chosen) && std::bytes_eq(&a.name, name) {
+            return i
+        }
+    }
+    return -1
+}
+
+// The index of the option `-c` usable with command `chosen`, or -1.
+fn find_short(s: &Spec, chosen: i32, c: u8) -> i32 {
+    if c == 0 {
+        return -1
+    }
+    for i in 0..len(s.args) {
+        if s.args[i].short == c && in_scope(s.args[i].command, chosen) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn find_command(s: &Spec, name: &[u8]) -> i32 {
+    for i in 0..len(s.commands) {
+        let c = &s.commands[i]
+        if std::bytes_eq(&c.name, name) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn has_digit_short(s: &Spec, chosen: i32) -> bool {
+    for i in 0..len(s.args) {
+        if is_digit(s.args[i].short) && in_scope(s.args[i].command, chosen) {
+            return true
+        }
+    }
+    return false
+}
+
+// `-` digits, optionally `.` digits.
+fn is_negative_number(a: &[u8]) -> bool {
+    let n = len(a)
+    if n < 2 || a[0] != '-' {
+        return false
+    }
+    var i = 1
+    while i < n && is_digit(a[i]) {
+        i += 1
+    }
+    if i == 1 {
+        return false
+    }
+    if i == n {
+        return true
+    }
+    if a[i] != '.' || i + 1 == n {
+        return false
+    }
+    i += 1
+    while i < n && is_digit(a[i]) {
+        i += 1
+    }
+    return i == n
+}
+
+// Whether an argument is read as an option (or `--`) rather than as a
+// positional or a separate value.
+fn looks_like_option(s: &Spec, chosen: i32, a: &[u8]) -> bool {
+    if len(a) < 2 || a[0] != '-' {
+        return false
+    }
+    if is_negative_number(a) && !has_digit_short(s, chosen) {
+        return false
+    }
+    return true
+}
+
+// Whether the Levenshtein distance between `a` and `b` is at most 2. The
+// work is O(len(a) * len(b)), and nothing is done when the lengths differ
+// by more than 2, so a very long `a` costs nothing against a short `b`.
+fn within_two_edits(a: &[u8], b: &[u8]) -> bool {
+    let la = len(a)
+    let lb = len(b)
+    if la > lb + 2 || lb > la + 2 {
+        return false
+    }
+    var above: [i32] = seq_new()
+    for j in 0..lb + 1 {
+        push(above, j)
+    }
+    for i in 0..la {
+        var row: [i32] = seq_new()
+        push(row, i + 1)
+        for j in 0..lb {
+            var best = above[j]
+            if a[i] != b[j] {
+                best += 1
+            }
+            if above[j + 1] + 1 < best {
+                best = above[j + 1] + 1
+            }
+            if row[j] + 1 < best {
+                best = row[j] + 1
+            }
+            push(row, best)
+        }
+        above = row
+    }
+    return above[lb] <= 2
+}
+
+// Append `--long` to `hint` when exactly one long option usable with
+// `chosen` (the automatic ones included) is within two edits of `name`.
+fn suggest_long(s: &Spec, chosen: i32, name: &[u8], hint: &mut bytes) {
+    if len(name) == 0 {
+        return
+    }
+    var hits = 0
+    var found = -1
+    for i in 0..len(s.args) {
+        let a = &s.args[i]
+        if !a.positional && in_scope(a.command, chosen) && within_two_edits(name, &a.name) {
+            hits += 1
+            found = i
+        }
+    }
+    let help = std::bytes_from_str("help")
+    let help_hit = within_two_edits(name, &help)
+    if help_hit {
+        hits += 1
+    }
+    let version = std::bytes_from_str("version")
+    let version_hit = len(s.version) > 0 && within_two_edits(name, &version)
+    if version_hit {
+        hits += 1
+    }
+    if hits != 1 {
+        return
+    }
+    std::append_str(hint, "--")
+    if help_hit {
+        std::append_bytes(hint, &help)
+    } else if version_hit {
+        std::append_bytes(hint, &version)
+    } else {
+        let a = &s.args[found]
+        std::append_bytes(hint, &a.name)
+    }
+}
+
+// Append the command name within two edits of `name` when there is exactly one.
+fn suggest_command(s: &Spec, name: &[u8], hint: &mut bytes) {
+    if len(name) == 0 {
+        return
+    }
+    var hits = 0
+    var found = -1
+    for i in 0..len(s.commands) {
+        let c = &s.commands[i]
+        if within_two_edits(name, &c.name) {
+            hits += 1
+            found = i
+        }
+    }
+    if hits == 1 {
+        let c = &s.commands[found]
+        std::append_bytes(hint, &c.name)
+    }
+}
+
+// Record one more value for entry `at`. Returns false, storing nothing, when
+// it already has one and does not repeat.
+fn store(m: &mut Matches, at: i32, repeated: bool, v: &[u8]) -> bool {
+    let e = &mut m.entries[at]
+    if e.count > 0 && !repeated {
+        return false
+    }
+    if e.count == 0 {
+        e.values = seq_new()
+    }
+    e.count += 1
+    push(e.values, std::clone_bytes(v))
+    return true
+}
+
+// An error of `kind` about the option written as `shown`.
+fn option_error(kind: ErrorKind, command: i32, shown: &[u8]) -> Error {
+    var e = new_error(kind, command)
+    std::append_byte_slice(&mut e.name, shown)
+    return e
+}
+
+// Give option `at` its value: the bytes `attached` to the option when
+// `has_attached`, else the argument at `next`. `shown` is the option as it
+// was typed. Returns the index of the next argument to read.
+fn take_value(s: &Spec, m: &mut Matches, argv: &[bytes], at: i32, shown: &[u8], has_attached: bool, attached: &[u8], next: i32) -> Result<i32, Error> {
+    let repeated = s.args[at].repeated
+    if has_attached {
+        if !store(m, at, repeated, attached) {
+            return Result::Err(option_error(ErrorKind::DuplicateOption, m.command, shown))
+        }
+        return Result::Ok(next)
+    }
+    if next >= len(argv) {
+        return Result::Err(option_error(ErrorKind::MissingValue, m.command, shown))
+    }
+    let v = &argv[next]
+    if looks_like_option(s, m.command, v) {
+        return Result::Err(option_error(ErrorKind::MissingValue, m.command, shown))
+    }
+    if !store(m, at, repeated, v) {
+        return Result::Err(option_error(ErrorKind::DuplicateOption, m.command, shown))
+    }
+    return Result::Ok(next + 1)
+}
+
+// Handle `--name` or `--name=value` at `argv[at]`.
+fn take_long(s: &Spec, m: &mut Matches, argv: &[bytes], at: i32) -> Result<Step, Error> {
+    let a = &argv[at]
+    let n = len(a)
+    var eq = n
+    for j in 2..n {
+        if a[j] == '=' {
+            eq = j
+            break
+        }
+    }
+    let name = a[2:eq]
+    let shown = a[0:eq]
+    var after = n
+    if eq < n {
+        after = eq + 1
+    }
+    let attached = a[after:n]
+    let found = find_long(s, m.command, name)
+    if found >= 0 {
+        if s.args[found].takes_value {
+            let next = take_value(s, m, argv, found, shown, eq < n, attached, at + 1)?
+            return Result::Ok(Step::Go(next))
+        }
+        if eq < n {
+            var e = option_error(ErrorKind::UnexpectedValue, m.command, shown)
+            std::append_byte_slice(&mut e.value, attached)
+            return Result::Err(e)
+        }
+        m.entries[found].count = m.entries[found].count + 1
+        return Result::Ok(Step::Go(at + 1))
+    }
+    let help = std::bytes_eq_str(name, "help")
+    let version = len(s.version) > 0 && std::bytes_eq_str(name, "version")
+    if help || version {
+        if eq < n {
+            var e = option_error(ErrorKind::UnexpectedValue, m.command, shown)
+            std::append_byte_slice(&mut e.value, attached)
+            return Result::Err(e)
+        }
+        if help {
+            return Result::Ok(Step::WantHelp)
+        }
+        return Result::Ok(Step::WantVersion)
+    }
+    var e = option_error(ErrorKind::UnknownOption, m.command, shown)
+    suggest_long(s, m.command, name, &mut e.hint)
+    return Result::Err(e)
+}
+
+// Handle the cluster of short options at `argv[at]`.
+fn take_short(s: &Spec, m: &mut Matches, argv: &[bytes], at: i32) -> Result<Step, Error> {
+    let a = &argv[at]
+    let n = len(a)
+    for j in 1..n {
+        let c = a[j]
+        let found = find_short(s, m.command, c)
+        if found < 0 {
+            if c == 'h' {
+                return Result::Ok(Step::WantHelp)
+            }
+            if c == 'V' && len(s.version) > 0 {
+                return Result::Ok(Step::WantVersion)
+            }
+            var e = new_error(ErrorKind::UnknownOption, m.command)
+            push(e.name, '-')
+            push(e.name, c)
+            return Result::Err(e)
+        }
+        if s.args[found].takes_value {
+            var shown: bytes = seq_new()
+            push(shown, '-')
+            push(shown, c)
+            let next = take_value(s, m, argv, found, &shown, j + 1 < n, a[j + 1:n], at + 1)?
+            return Result::Ok(Step::Go(next))
+        }
+        m.entries[found].count = m.entries[found].count + 1
+    }
+    return Result::Ok(Step::Go(at + 1))
+}
+
+// Make `chosen` the command of `m` and bring its defaults into force.
+fn choose_command(s: &Spec, m: &mut Matches, chosen: i32) {
+    m.command = chosen
+    let c = &s.commands[chosen]
+    std::append_bytes(&mut m.command_name, &c.name)
+    for i in 0..len(s.args) {
+        let a = &s.args[i]
+        if a.command == chosen && a.has_fallback {
+            let e = &mut m.entries[i]
+            push(e.values, std::clone_bytes(&a.fallback))
+        }
+    }
+}
+
+// Give the positional argument `v` to the next positional of the current
+// command that still takes one.
+fn take_positional(s: &Spec, m: &mut Matches, v: &[u8]) -> Result<bool, Error> {
+    for i in 0..len(s.args) {
+        let a = &s.args[i]
+        if a.positional && a.command == m.command && store(m, i, a.repeated, v) {
+            return Result::Ok(true)
+        }
+    }
+    var e = new_error(ErrorKind::TooManyPositionals, m.command)
+    std::append_byte_slice(&mut e.value, v)
+    return Result::Err(e)
+}
+
+/// Parse `argv`, the arguments after the program name, against `s`.
+///
+/// Returns `Ok(Outcome::Matched(m))` for an ordinary command line,
+/// `Ok(Outcome::Help(command))` or `Ok(Outcome::Version)` when help or the
+/// version was asked for, and otherwise the first error met reading left to
+/// right. Missing required options and positionals are reported after the
+/// last argument, in declaration order. A wrong spec is reported as
+/// `BadSpec` before any argument is read. Nothing traps, whatever the bytes.
+///
+/// The conventions are listed at the top of `src/flint.cave` and in the
+/// README. Every argument is copied once. Each argument is looked up by a
+/// scan of the declarations, so the time is O(bytes of `argv` + arguments x
+/// declarations), plus the check of the spec (see `validate`).
+pub fn parse(s: &Spec, argv: &[bytes]) -> Result<Outcome, Error> {
+    let checked = validate(s)?
+    var m = Matches { command: -1, command_name: seq_new(), entries: seq_new() }
+    for a in &s.args {
+        var e = Entry { command: a.command, positional: a.positional, name: std::clone_bytes(&a.name), count: 0, values: seq_new() }
+        if a.command == -1 && a.has_fallback {
+            push(e.values, std::clone_bytes(&a.fallback))
+        }
+        push(m.entries, e)
+    }
+    let n = len(argv)
+    var ended = false
+    var i = 0
+    while i < n {
+        let a = &argv[i]
+        if !ended && looks_like_option(s, m.command, a) {
+            if a[1] != '-' {
+                let step = take_short(s, &mut m, argv, i)?
+                match step {
+                    Go(next) => { i = next }
+                    WantHelp => { return Result::Ok(Outcome::Help(m.command)) }
+                    WantVersion => { return Result::Ok(Outcome::Version) }
+                }
+            } else if len(a) == 2 {
+                ended = true
+                i += 1
+            } else {
+                let step = take_long(s, &mut m, argv, i)?
+                match step {
+                    Go(next) => { i = next }
+                    WantHelp => { return Result::Ok(Outcome::Help(m.command)) }
+                    WantVersion => { return Result::Ok(Outcome::Version) }
+                }
+            }
+            continue
+        }
+        i += 1
+        if len(s.commands) > 0 && m.command < 0 {
+            let chosen = find_command(s, a)
+            if chosen < 0 {
+                var e = new_error(ErrorKind::UnknownCommand, -1)
+                std::append_bytes(&mut e.name, a)
+                suggest_command(s, a, &mut e.hint)
+                return Result::Err(e)
+            }
+            choose_command(s, &mut m, chosen)
+            continue
+        }
+        let placed = take_positional(s, &mut m, a)?
+    }
+    if len(s.commands) > 0 && m.command < 0 {
+        return Result::Err(new_error(ErrorKind::MissingCommand, -1))
+    }
+    for k in 0..len(s.args) {
+        let a = &s.args[k]
+        if !a.required || !in_scope(a.command, m.command) || m.entries[k].count > 0 {
+            continue
+        }
+        if a.positional {
+            return Result::Err(option_error(ErrorKind::MissingPositional, m.command, &a.name))
+        }
+        var e = new_error(ErrorKind::MissingOption, m.command)
+        std::append_str(&mut e.name, "--")
+        std::append_bytes(&mut e.name, &a.name)
+        return Result::Err(e)
+    }
+    return Result::Ok(Outcome::Matched(m))
+}
+
+/// Parse the arguments this process was started with, leaving out the
+/// program name: `parse` over `args::get(1)` to `args::get(args::count() - 1)`.
+pub fn parse_process(s: &Spec) -> Result<Outcome, Error> {
+    var argv: [bytes] = seq_new()
+    for i in 1..args::count() {
+        var a: bytes = seq_new()
+        if args::get(i, &mut a) {
+            push(argv, a)
+        }
+    }
+    return parse(s, &argv)
+}
+
+// ---------------------------------------------------------------------------
+// Reading the result
+// ---------------------------------------------------------------------------
+
+// The index of the entry called `name` that belongs to the root or to the
+// chosen command, or -1.
+fn find_entry(m: &Matches, name: &str) -> i32 {
+    for i in 0..len(m.entries) {
+        let e = &m.entries[i]
+        if in_scope(e.command, m.command) && std::bytes_eq_str(&e.name, name) {
+            return i
+        }
+    }
+    return -1
+}
+
+/// Whether the flag, option or positional `name` was given on the command
+/// line. A default does not count. False for a name that was not declared,
+/// or that belongs to a command other than the chosen one. Like every
+/// accessor, it finds the name by a scan of the declarations.
+pub fn present(m: &Matches, name: &str) -> bool {
+    return count(m, name) > 0
+}
+
+/// How many times `name` was given: the repetitions of a flag (`-vvv` is 3),
+/// or the number of values of an option or positional. 0 for a name that
+/// was not given or not declared.
+pub fn count(m: &Matches, name: &str) -> i32 {
+    let at = find_entry(m, name)
+    if at < 0 {
+        return 0
+    }
+    return m.entries[at].count
+}
+
+/// How many values `name` has: those given on the command line, or 1 for an
+/// option left at its default. 0 for a flag, for a name without a value and
+/// for a name that was not declared.
+pub fn values_len(m: &Matches, name: &str) -> i32 {
+    let at = find_entry(m, name)
+    if at < 0 {
+        return 0
+    }
+    let e = &m.entries[at]
+    return len(e.values)
+}
+
+/// Append value number `i` (from 0, in command-line order) of `name` to
+/// `out`, unchanged, and return true. Returns false and leaves `out` alone
+/// when `i` is not in `0..values_len(m, name)`.
+pub fn value_at(m: &Matches, name: &str, i: i32, out: &mut bytes) -> bool {
+    let at = find_entry(m, name)
+    if at < 0 {
+        return false
+    }
+    let e = &m.entries[at]
+    if i < 0 || i >= len(e.values) {
+        return false
+    }
+    std::append_bytes(out, &e.values[i])
+    return true
+}
+
+/// Append the value of `name` to `out`, unchanged, and return true: the
+/// value given, the default if none was given, or the last one of a
+/// repeated option or rest positional. Returns false and leaves `out` alone
+/// when there is no value.
+pub fn value(m: &Matches, name: &str, out: &mut bytes) -> bool {
+    return value_at(m, name, values_len(m, name) - 1, out)
+}
+
+// Read `[+-]digits` as an `i64`.
+fn read_i64(text: &[u8]) -> Number {
+    let n = len(text)
+    var i = 0
+    var negative = false
+    if n > 0 && (text[0] == '-' || text[0] == '+') {
+        negative = text[0] == '-'
+        i = 1
+    }
+    if i == n {
+        return Number::Malformed
+    }
+    for j in i..n {
+        if !is_digit(text[j]) {
+            return Number::Malformed
+        }
+    }
+    // Accumulate below zero, where the range is one wider.
+    let lowest: i64 = -9223372036854775807 - 1
+    var acc: i64 = 0
+    for j in i..n {
+        let d = (text[j] - '0') as i64
+        if acc < (lowest + d) / 10 {
+            return Number::TooBig
+        }
+        acc = acc * 10 - d
+    }
+    if negative {
+        return Number::Exact(acc)
+    }
+    if acc == lowest {
+        return Number::TooBig
+    }
+    return Number::Exact(-acc)
+}
+
+/// Read value number `i` of `name` as a decimal integer in `low..high`,
+/// both ends included. The text is an optional `+` or `-` and one or more
+/// ASCII digits, with nothing else.
+///
+/// Errors, none of which trap:
+///   - `InvalidNumber`: the text is not a number;
+///   - `OutOfRange`: the number is below `low` or above `high`, or does not
+///     fit in an `i64` (always the case when `low > high`);
+///   - `MissingOption` or `MissingPositional`: there is no value number `i`;
+///   - `BadSpec(UnknownName)`: `name` was not declared for the root or the
+///     chosen command.
+pub fn value_at_i64(m: &Matches, name: &str, i: i32, low: i64, high: i64) -> Result<i64, Error> {
+    let at = find_entry(m, name)
+    if at < 0 {
+        var e = new_error(ErrorKind::BadSpec(SpecFault::UnknownName), m.command)
+        std::append_str(&mut e.name, name)
+        return Result::Err(e)
+    }
+    let entry = &m.entries[at]
+    var shown: bytes = seq_new()
+    if !entry.positional {
+        std::append_str(&mut shown, "--")
+    }
+    std::append_str(&mut shown, name)
+    if i < 0 || i >= len(entry.values) {
+        if entry.positional {
+            return Result::Err(option_error(ErrorKind::MissingPositional, m.command, &shown))
+        }
+        return Result::Err(option_error(ErrorKind::MissingOption, m.command, &shown))
+    }
+    let text = &entry.values[i]
+    match read_i64(text) {
+        Exact(v) => {
+            if v >= low && v <= high {
+                return Result::Ok(v)
+            }
+        }
+        Malformed => {
+            var e = option_error(ErrorKind::InvalidNumber, m.command, &shown)
+            std::append_bytes(&mut e.value, text)
+            return Result::Err(e)
+        }
+        TooBig => { }
+    }
+    var e = option_error(ErrorKind::OutOfRange, m.command, &shown)
+    std::append_bytes(&mut e.value, text)
+    e.low = low
+    e.high = high
+    return Result::Err(e)
+}
+
+/// Read the value of `name` (the one `value` returns) as a decimal integer
+/// in `low..high`, both ends included. See `value_at_i64` for the syntax
+/// and the errors; an option that was not given and has no default is
+/// `MissingOption`.
+pub fn value_i64(m: &Matches, name: &str, low: i64, high: i64) -> Result<i64, Error> {
+    let last = values_len(m, name) - 1
+    if last < 0 {
+        return value_at_i64(m, name, 0, low, high)
+    }
+    return value_at_i64(m, name, last, low, high)
+}
+
+/// The index of the chosen command, counting `command` declarations from 0,
+/// or -1 when the spec has no commands.
+pub fn command_index(m: &Matches) -> i32 {
+    return m.command
+}
+
+/// Whether the chosen command is called `name`.
+pub fn command_is(m: &Matches, name: &str) -> bool {
+    return m.command >= 0 && std::bytes_eq_str(&m.command_name, name)
+}
+
+/// Append the name of the chosen command to `out` and return true, or
+/// return false when the spec has no commands.
+pub fn command_name(m: &Matches, out: &mut bytes) -> bool {
+    if m.command < 0 {
+        return false
+    }
+    std::append_bytes(out, &m.command_name)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 {
+        return '0' + v
+    }
+    return 'a' + (v - 10)
+}
+
+// Append argument bytes so that they are safe and short on one line: at most
+// 64 bytes and then `...`; control bytes as `\xHH`; and bytes above 0x7f as
+// `\xHH` too unless the part shown is valid UTF-8.
+fn append_shown(out: &mut bytes, text: &[u8]) {
+    var end = len(text)
+    if end > 64 {
+        end = 64
+        // Do not cut a UTF-8 character in half.
+        var back = 0
+        while back < 3 && end > 0 && (text[end] & 192) == 128 {
+            end -= 1
+            back += 1
+        }
+    }
+    let part = std::clone_bytes(text[0:end])
+    let plain = is_utf8(part)
+    for c in &part {
+        let b = *c
+        if b < 32 || b == 127 || (b > 127 && !plain) {
+            std::append_str(out, "\\x")
+            push(out, hex_digit(b >> 4))
+            push(out, hex_digit(b & 15))
+        } else {
+            push(out, b)
+        }
+    }
+    if end < len(text) {
+        std::append_str(out, "...")
+    }
+}
+
+// Append an option as `--name`, or a positional as `<name>`.
+fn append_target(out: &mut bytes, name: &[u8]) {
+    if len(name) > 0 && name[0] == '-' {
+        append_shown(out, name)
+        return
+    }
+    push(out, '<')
+    append_shown(out, name)
+    push(out, '>')
+}
+
+fn append_quoted(out: &mut bytes, text: &[u8]) {
+    push(out, '"')
+    append_shown(out, text)
+    push(out, '"')
+}
+
+fn fault_text(fault: SpecFault, out: &mut bytes) {
+    match fault {
+        EmptyName => { std::append_str(out, "empty name") }
+        BadName => { std::append_str(out, "invalid name") }
+        BadShort => { std::append_str(out, "invalid short option") }
+        ReservedName => { std::append_str(out, "reserved option name") }
+        DuplicateName => { std::append_str(out, "duplicate name") }
+        DuplicateShort => { std::append_str(out, "duplicate short option") }
+        DuplicateCommand => { std::append_str(out, "duplicate command") }
+        RequiredAfterOptional => { std::append_str(out, "required positional after an optional one") }
+        PositionalAfterRest => { std::append_str(out, "positional after a rest positional") }
+        PositionalWithCommands => { std::append_str(out, "positional on a program that has commands") }
+        UnknownName => { std::append_str(out, "no option or positional named") }
+    }
+}
+
+/// Append a one-line message for `e` to `out`, ending in a newline, such as
+/// `tool: unknown option --verbos (did you mean --verbose?)`.
+///
+/// The line starts with the program name of `s`. Bytes that came from the
+/// command line are made safe to print: a value longer than 64 bytes is cut
+/// there and followed by `...`, control bytes are written as `\xHH`, and so
+/// are bytes above 0x7f unless the part shown is valid UTF-8.
+pub fn render_error(s: &Spec, e: &Error, out: &mut bytes) {
+    if len(s.name) > 0 {
+        std::append_bytes(out, &s.name)
+        std::append_str(out, ": ")
+    }
+    match e.kind {
+        BadSpec(fault) => {
+            std::append_str(out, "bad spec: ")
+            fault_text(fault, out)
+            if len(e.name) > 0 {
+                push(out, ' ')
+                append_quoted(out, &e.name)
+            }
+        }
+        UnknownOption => {
+            std::append_str(out, "unknown option ")
+            append_shown(out, &e.name)
+            if len(e.hint) > 0 {
+                std::append_str(out, " (did you mean ")
+                std::append_bytes(out, &e.hint)
+                std::append_str(out, "?)")
+            }
+        }
+        MissingValue => {
+            std::append_str(out, "option ")
+            append_shown(out, &e.name)
+            std::append_str(out, " requires a value")
+        }
+        UnexpectedValue => {
+            std::append_str(out, "option ")
+            append_shown(out, &e.name)
+            std::append_str(out, " does not take a value")
+        }
+        MissingOption => {
+            std::append_str(out, "missing required option ")
+            append_shown(out, &e.name)
+        }
+        MissingPositional => {
+            std::append_str(out, "missing required argument ")
+            append_target(out, &e.name)
+        }
+        TooManyPositionals => {
+            std::append_str(out, "unexpected argument ")
+            append_quoted(out, &e.value)
+        }
+        DuplicateOption => {
+            std::append_str(out, "option ")
+            append_shown(out, &e.name)
+            std::append_str(out, " given more than once")
+        }
+        InvalidNumber => {
+            std::append_str(out, "invalid number ")
+            append_quoted(out, &e.value)
+            std::append_str(out, " for ")
+            append_target(out, &e.name)
+        }
+        OutOfRange => {
+            std::append_str(out, "number ")
+            append_quoted(out, &e.value)
+            std::append_str(out, " for ")
+            append_target(out, &e.name)
+            std::append_str(out, " is out of range (")
+            std::append_i64_decimal(out, e.low)
+            std::append_str(out, " to ")
+            std::append_i64_decimal(out, e.high)
+            push(out, ')')
+        }
+        UnknownCommand => {
+            std::append_str(out, "unknown command ")
+            append_quoted(out, &e.name)
+            if len(e.hint) > 0 {
+                std::append_str(out, " (did you mean ")
+                append_quoted(out, &e.hint)
+                std::append_str(out, "?)")
+            }
+        }
+        MissingCommand => {
+            std::append_str(out, "missing command")
+        }
+    }
+    push(out, '\n')
+}
+
+/// The conventional exit status for `e`: 2 for a mistake on the command
+/// line, and 70 (`EX_SOFTWARE` of sysexits.h) for `BadSpec`, which is a
+/// mistake in the program.
+pub fn exit_status(e: &Error) -> i32 {
+    match e.kind {
+        BadSpec(fault) => { return 70 }
+        _ => { return 2 }
+    }
+}
+
+/// Append `NAME VERSION` and a newline to `out`.
+pub fn render_version(s: &Spec, out: &mut bytes) {
+    std::append_bytes(out, &s.name)
+    push(out, ' ')
+    std::append_bytes(out, &s.version)
+    push(out, '\n')
+}
+
+// ---------------------------------------------------------------------------
+// Help text
+// ---------------------------------------------------------------------------
+
+fn help_width() -> i32 {
+    return 80
+}
+
+// The widest left column that still has its help text on the same line.
+fn widest_left() -> i32 {
+    return 26
+}
+
+// The number of columns `text` takes, counting one per UTF-8 character.
+fn columns(text: &[u8]) -> i32 {
+    var n = 0
+    for c in text {
+        if (c & 192) != 128 {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn pad(out: &mut bytes, n: i32) {
+    for i in 0..n {
+        push(out, ' ')
+    }
+}
+
+// Append `word` to a line whose cursor is at column `col`: after a space, or
+// at the start of a new line indented by `indent` when it would pass the
+// width. `fresh` says nothing is on the line yet. Returns the new column.
+fn put_word(out: &mut bytes, word: &[u8], col: i32, indent: i32, fresh: bool) -> i32 {
+    let w = columns(word)
+    if fresh {
+        std::append_byte_slice(out, word)
+        return col + w
+    }
+    if col + 1 + w > help_width() {
+        push(out, '\n')
+        pad(out, indent)
+        std::append_byte_slice(out, word)
+        return indent + w
+    }
+    push(out, ' ')
+    std::append_byte_slice(out, word)
+    return col + 1 + w
+}
+
+fn put_str(out: &mut bytes, word: &str, col: i32, indent: i32) -> i32 {
+    let b = std::bytes_from_str(word)
+    return put_word(out, &b, col, indent, false)
+}
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+}
+
+fn has_blank(text: &[u8]) -> bool {
+    for c in text {
+        if is_blank(c) {
+            return true
+        }
+    }
+    return false
+}
+
+fn has_word(text: &[u8]) -> bool {
+    for c in text {
+        if !is_blank(c) {
+            return true
+        }
+    }
+    return false
+}
+
+// Append the words of `text`, wrapped, with the cursor already at column
+// `indent`, where every further line starts too. Returns the new column.
+fn put_paragraph(out: &mut bytes, text: &[u8], indent: i32) -> i32 {
+    let n = len(text)
+    var col = indent
+    var fresh = true
+    var i = 0
+    while i < n {
+        if is_blank(text[i]) {
+            i += 1
+            continue
+        }
+        var end = i
+        while end < n && !is_blank(text[end]) {
+            end += 1
+        }
+        col = put_word(out, text[i:end], col, indent, fresh)
+        fresh = false
+        i = end
+    }
+    return col
+}
+
+// The rows of one section of the help text. Row `i` is `lefts[i]` in the
+// left column, then the words of `helps[i]`, then `tails[i]` as one word
+// that is never broken.
+struct Rows {
+    lefts: [bytes],
+    helps: [bytes],
+    tails: [bytes],
+}
+
+fn new_rows() -> Rows {
+    return Rows { lefts: seq_new(), helps: seq_new(), tails: seq_new() }
+}
+
+fn add_row(rows: &mut Rows, left: bytes, help: &[u8]) {
+    push(rows.lefts, left)
+    push(rows.helps, std::clone_bytes(help))
+    push(rows.tails, seq_new())
+}
+
+// Append one titled section of two-column rows, or nothing without rows.
+fn put_rows(out: &mut bytes, title: &str, rows: &Rows) {
+    let lefts = &rows.lefts
+    if len(lefts) == 0 {
+        return
+    }
+    push(out, '\n')
+    std::append_str(out, title)
+    std::append_str(out, ":\n")
+    var widest = 4
+    for l in &lefts {
+        let w = columns(l)
+        if w <= widest_left() && w > widest {
+            widest = w
+        }
+    }
+    let column = widest + 4
+    for i in 0..len(lefts) {
+        let l = &lefts[i]
+        let h = &rows.helps[i]
+        let tail = &rows.tails[i]
+        std::append_str(out, "  ")
+        std::append_bytes(out, l)
+        let worded = has_word(h)
+        if worded || len(tail) > 0 {
+            let w = columns(l)
+            if w <= widest_left() {
+                pad(out, column - 2 - w)
+            } else {
+                push(out, '\n')
+                pad(out, column)
+            }
+            let col = put_paragraph(out, h, column)
+            if len(tail) > 0 {
+                let end = put_word(out, tail, col, column, !worded)
+            }
+        }
+        push(out, '\n')
+    }
+}
+
+// `<name>`, `[name]`, `<name>...` or `[name]...`.
+fn positional_form(a: &Arg) -> bytes {
+    var t: bytes = seq_new()
+    if a.required {
+        push(t, '<')
+        std::append_bytes(&mut t, &a.name)
+        push(t, '>')
+    } else {
+        push(t, '[')
+        std::append_bytes(&mut t, &a.name)
+        push(t, ']')
+    }
+    if a.repeated {
+        std::append_str(&mut t, "...")
+    }
+    return t
+}
+
+// Append the rows for the options of command `owner` (-1: the root).
+fn option_rows(s: &Spec, owner: i32, rows: &mut Rows) {
+    for a in &s.args {
+        if a.positional || a.command != owner {
+            continue
+        }
+        var l: bytes = seq_new()
+        if a.short != 0 {
+            push(l, '-')
+            push(l, a.short)
+            std::append_str(&mut l, ", ")
+        } else {
+            pad(&mut l, 4)
+        }
+        std::append_str(&mut l, "--")
+        std::append_bytes(&mut l, &a.name)
+        if a.takes_value {
+            std::append_str(&mut l, " <")
+            std::append_bytes(&mut l, &a.value_name)
+            push(l, '>')
+        }
+        if a.repeated {
+            std::append_str(&mut l, "...")
+        }
+        add_row(rows, l, &a.help)
+        if a.has_fallback {
+            let quoted = !has_word(&a.fallback) || has_blank(&a.fallback)
+            let tail = &mut rows.tails[len(rows.tails) - 1]
+            std::append_str(tail, "[default: ")
+            if quoted {
+                push(tail, '"')
+            }
+            std::append_bytes(tail, &a.fallback)
+            if quoted {
+                push(tail, '"')
+            }
+            push(tail, ']')
+        }
+    }
+}
+
+// Append the row of an automatic option, with its short form when the
+// letter is free in the scope of command `chosen`.
+fn automatic_row(s: &Spec, chosen: i32, short: u8, long: &str, help: &str, rows: &mut Rows) {
+    var l: bytes = seq_new()
+    if find_short(s, chosen, short) < 0 {
+        push(l, '-')
+        push(l, short)
+        std::append_str(&mut l, ", ")
+    } else {
+        pad(&mut l, 4)
+    }
+    std::append_str(&mut l, long)
+    let text = std::bytes_from_str(help)
+    add_row(rows, l, &text)
+}
+
+// Append the required options of command `owner` to the usage line.
+fn put_required_options(s: &Spec, owner: i32, out: &mut bytes, col: i32) -> i32 {
+    var at = col
+    for a in &s.args {
+        if a.positional || !a.required || a.command != owner {
+            continue
+        }
+        var t: bytes = seq_new()
+        std::append_str(&mut t, "--")
+        std::append_bytes(&mut t, &a.name)
+        at = put_word(out, &t, at, 8, false)
+        var v: bytes = seq_new()
+        push(v, '<')
+        std::append_bytes(&mut v, &a.value_name)
+        push(v, '>')
+        at = put_word(out, &v, at, 8, false)
+    }
+    return at
+}
+
+/// Append the help text to `out`: for the root when `command` is -1, else
+/// for the command with that index (the number `Outcome::Help` carries). An
+/// index that names no command gives the root's text.
+///
+/// The text is a usage line, the description, then the sections
+/// `Arguments`, `Commands`, `Options` and, for a command, `Global options`,
+/// each listing its entries in declaration order with the help text in an
+/// aligned column. Lines are wrapped at 80 columns between words: runs of
+/// spaces, tabs and newlines in help text and descriptions count as one
+/// space, and a word longer than a line is not broken. Columns are counted
+/// one per UTF-8 character. An entry wider than 26 columns has its help
+/// text on the following line. A default is shown after the help text as
+/// `[default: VALUE]`, kept on one line, with the value in double quotes
+/// when it is empty or holds a space. The output for a given spec never
+/// varies.
+/// A spec that `validate` rejects still renders, without trapping.
+pub fn render_help(s: &Spec, command: i32, out: &mut bytes) {
+    var chosen = command
+    if chosen < 0 || chosen >= len(s.commands) {
+        chosen = -1
+    }
+    std::append_str(out, "Usage:")
+    var col = put_word(out, &s.name, 6, 8, false)
+    if chosen >= 0 {
+        let c = &s.commands[chosen]
+        col = put_word(out, &c.name, col, 8, false)
+    }
+    col = put_str(out, "[OPTIONS]", col, 8)
+    col = put_required_options(s, -1, out, col)
+    if chosen >= 0 {
+        col = put_required_options(s, chosen, out, col)
+    }
+    var arguments = new_rows()
+    for a in &s.args {
+        if a.positional && a.command == chosen {
+            let form = positional_form(a)
+            col = put_word(out, &form, col, 8, false)
+            add_row(&mut arguments, form, &a.help)
+        }
+    }
+    if chosen < 0 && len(s.commands) > 0 {
+        col = put_str(out, "<COMMAND>", col, 8)
+    }
+    push(out, '\n')
+    var about = std::clone_bytes(&s.about)
+    if chosen >= 0 {
+        let c = &s.commands[chosen]
+        about = std::clone_bytes(&c.about)
+    }
+    if has_word(&about) {
+        push(out, '\n')
+        let end = put_paragraph(out, &about, 0)
+        push(out, '\n')
+    }
+    put_rows(out, "Arguments", &arguments)
+    if chosen < 0 {
+        var commands = new_rows()
+        for c in &s.commands {
+            add_row(&mut commands, std::clone_bytes(&c.name), &c.about)
+        }
+        put_rows(out, "Commands", &commands)
+    }
+    var options = new_rows()
+    option_rows(s, chosen, &mut options)
+    automatic_row(s, chosen, 'h', "--help", "Print help", &mut options)
+    if chosen < 0 && len(s.version) > 0 {
+        automatic_row(s, chosen, 'V', "--version", "Print version", &mut options)
+    }
+    put_rows(out, "Options", &options)
+    if chosen >= 0 {
+        var globals = new_rows()
+        option_rows(s, -1, &mut globals)
+        if len(s.version) > 0 {
+            automatic_row(s, chosen, 'V', "--version", "Print version", &mut globals)
+        }
+        put_rows(out, "Global options", &globals)
+    }
+}

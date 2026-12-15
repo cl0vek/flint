@@ -1,0 +1,2012 @@
+// Tests for Flint. Run from the package directory:
+//
+//     cave test tests/flint_test.cave --dep flint=src
+//
+// Every test parses an explicit argument list, so none depends on the
+// arguments of the test process.
+
+use std::Result
+use flint::Spec
+use flint::Matches
+use flint::Error
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Split `line` at single spaces into arguments. `''` stands for an empty
+// argument, and an empty line is no arguments.
+fn argv(line: &str) -> [bytes] {
+    var out: [bytes] = seq_new()
+    if len(line) == 0 {
+        return out
+    }
+    var cur: bytes = seq_new()
+    for c in line {
+        if c == ' ' {
+            push(out, cur)
+            cur = seq_new()
+        } else {
+            push(cur, c)
+        }
+    }
+    push(out, cur)
+    for i in 0..len(out) {
+        if std::bytes_eq_str(&out[i], "''") {
+            out[i] = seq_new()
+        }
+    }
+    return out
+}
+
+// A spec without commands, with one of each kind of declaration.
+fn greet_spec() -> Spec {
+    var s = flint::new_spec("greet", "Print a greeting.", "1.2.0")
+    flint::flag(&mut s, "shout", 's', "Print in capitals")
+    flint::counter(&mut s, "verbose", 'v', "Say more")
+    flint::option(&mut s, "output", 'o', "FILE", "Write to FILE")
+    flint::option_default(&mut s, "times", 'n', "N", "1", "How many times")
+    flint::option_repeated(&mut s, "tag", 't', "TAG", "Add a tag")
+    flint::flag(&mut s, "dry-run", 0, "Do nothing")
+    flint::positional(&mut s, "name", "Who to greet")
+    flint::positional_optional(&mut s, "greeting", "What to say")
+    flint::rest(&mut s, "extra", "More words")
+    return s
+}
+
+// A spec with global options and three commands.
+fn tool_spec() -> Spec {
+    var s = flint::new_spec("tool", "A build tool.", "0.3.1")
+    flint::counter(&mut s, "verbose", 'v', "More output")
+    flint::option(&mut s, "config", 'c', "FILE", "Configuration file")
+    flint::command(&mut s, "build", "Compile the project")
+    flint::flag(&mut s, "release", 'r', "Optimise")
+    flint::option_default(&mut s, "jobs", 'j', "N", "4", "Parallel jobs")
+    flint::positional(&mut s, "target", "What to build")
+    flint::command(&mut s, "test", "Run the tests")
+    flint::option(&mut s, "filter", 'f', "TEXT", "Only tests whose name contains TEXT")
+    flint::rest(&mut s, "names", "Tests to run")
+    flint::command(&mut s, "deploy", "Upload the build")
+    flint::option_required(&mut s, "to", 0, "HOST", "Where to upload")
+    return s
+}
+
+// A spec with exactly two positionals and a numeric option.
+fn copy_spec() -> Spec {
+    var s = flint::new_spec("copy", "", "")
+    flint::option(&mut s, "offset", 0, "N", "Where to start")
+    flint::positional(&mut s, "from", "Source")
+    flint::positional(&mut s, "to", "Destination")
+    return s
+}
+
+// A stand-in returned when a parse that should have matched did not. No
+// name is found in it, so the test that gets it fails.
+fn no_matches() -> Matches {
+    return Matches { command: -9, command_name: seq_new(), entries: seq_new() }
+}
+
+// Parse and return the matches. On any other outcome, print it (a failing
+// test's output is shown) and return the stand-in.
+fn matched_args(s: &Spec, a: &[bytes]) -> Matches {
+    match flint::parse(s, a) {
+        Ok(o) => {
+            match o {
+                Matched(m) => { return m }
+                Help(c) => { print("unexpected: help") }
+                Version => { print("unexpected: version") }
+            }
+        }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            flint::render_error(s, &e, &mut msg)
+            print(&msg)
+        }
+    }
+    return no_matches()
+}
+
+fn matched(s: &Spec, line: &str) -> Matches {
+    let a = argv(line)
+    return matched_args(s, &a)
+}
+
+// The rendered error of a parse, without its newline, or `no error`.
+fn failure_args(s: &Spec, a: &[bytes]) -> bytes {
+    var msg: bytes = seq_new()
+    match flint::parse(s, a) {
+        Ok(o) => { std::append_str(&mut msg, "no error") }
+        Err(e) => {
+            flint::render_error(s, &e, &mut msg)
+            if len(msg) > 0 && msg[len(msg) - 1] == '\n' {
+                let dropped = pop(msg)
+            }
+        }
+    }
+    return msg
+}
+
+fn failure(s: &Spec, line: &str) -> bytes {
+    let a = argv(line)
+    return failure_args(s, &a)
+}
+
+// Whether parsing `line` fails with exactly the message `want`.
+fn fails(s: &Spec, line: &str, want: &str) -> bool {
+    let got = failure(s, line)
+    if std::bytes_eq_str(&got, want) {
+        return true
+    }
+    print(&got)
+    return false
+}
+
+// 0 for matches, 100 + command + 1 for help (100 is the root), 200 for the
+// version, -1 for an error.
+fn outcome_code(s: &Spec, line: &str) -> i32 {
+    let a = argv(line)
+    match flint::parse(s, &a) {
+        Ok(o) => {
+            match o {
+                Matched(m) => { return 0 }
+                Help(c) => { return 101 + c }
+                Version => { return 200 }
+            }
+        }
+        Err(e) => { return -1 }
+    }
+}
+
+// Whether `name` has a value equal to `want`.
+fn value_is(m: &Matches, name: &str, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !flint::value(m, name, &mut got) {
+        print("no value")
+        return false
+    }
+    if std::bytes_eq_str(&got, want) {
+        return true
+    }
+    print(&got)
+    return false
+}
+
+fn value_at_is(m: &Matches, name: &str, i: i32, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !flint::value_at(m, name, i, &mut got) {
+        print("no value")
+        return false
+    }
+    if std::bytes_eq_str(&got, want) {
+        return true
+    }
+    print(&got)
+    return false
+}
+
+fn no_value(m: &Matches, name: &str) -> bool {
+    var got: bytes = seq_new()
+    return !flint::value(m, name, &mut got) && len(got) == 0
+}
+
+// The number read from `name`, or the rendered error without its newline.
+fn number_or_message(s: &Spec, m: &Matches, name: &str, low: i64, high: i64) -> bytes {
+    var out: bytes = seq_new()
+    match flint::value_i64(m, name, low, high) {
+        Ok(v) => { std::append_i64_decimal(&mut out, v) }
+        Err(e) => {
+            flint::render_error(s, &e, &mut out)
+            let dropped = pop(out)
+        }
+    }
+    return out
+}
+
+fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+fn i64_min() -> i64 {
+    return -9223372036854775807 - 1
+}
+
+// Whether `--offset=TEXT` of `copy_spec` reads as `want`, over the full range.
+fn offset_reads(text: &str, want: &str) -> bool {
+    let s = copy_spec()
+    var a: [bytes] = seq_new()
+    var first = std::bytes_from_str("--offset=")
+    std::append_str(&mut first, text)
+    push(a, first)
+    push(a, std::bytes_from_str("a"))
+    push(a, std::bytes_from_str("b"))
+    let m = matched_args(&s, &a)
+    let got = number_or_message(&s, &m, "offset", i64_min(), i64_max())
+    if std::bytes_eq_str(&got, want) {
+        return true
+    }
+    print(&got)
+    return false
+}
+
+fn line(out: &mut bytes, text: &str) {
+    std::append_str(out, text)
+    push(out, '\n')
+}
+
+// Whether two texts are equal; prints the one produced when they are not.
+fn same_text(got: &bytes, want: &bytes) -> bool {
+    if std::bytes_eq(got, want) {
+        return true
+    }
+    print(got)
+    return false
+}
+
+// The rendered error of `validate`, without its newline, or `valid`.
+fn spec_fault(s: &Spec) -> bytes {
+    var msg: bytes = seq_new()
+    match flint::validate(s) {
+        Ok(v) => { std::append_str(&mut msg, "valid") }
+        Err(e) => {
+            flint::render_error(s, &e, &mut msg)
+            let dropped = pop(msg)
+        }
+    }
+    return msg
+}
+
+fn fault_is(s: &Spec, want: &str) -> bool {
+    let got = spec_fault(s)
+    if !std::bytes_eq_str(&got, want) {
+        print(&got)
+        return false
+    }
+    // `parse` reports the same fault before it reads any argument.
+    let parsed = failure(s, "--help")
+    if !std::bytes_eq_str(&parsed, want) {
+        print(&parsed)
+        return false
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Flags and counters
+// ---------------------------------------------------------------------------
+
+fn test_long_flag() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--shout bob")
+    return flint::present(&m, "shout") && flint::count(&m, "shout") == 1 && value_is(&m, "name", "bob")
+}
+
+fn test_short_flag() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-s bob")
+    return flint::present(&m, "shout") && !flint::present(&m, "verbose")
+}
+
+fn test_flag_absent() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    return !flint::present(&m, "shout") && flint::count(&m, "shout") == 0 && flint::values_len(&m, "shout") == 0 && no_value(&m, "shout")
+}
+
+fn test_flag_with_dash_in_name() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--dry-run bob")
+    return flint::present(&m, "dry-run")
+}
+
+fn test_flag_given_twice_is_accepted() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-s --shout bob")
+    return flint::present(&m, "shout") && flint::count(&m, "shout") == 2
+}
+
+fn test_counter_cluster() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-vvv bob")
+    return flint::count(&m, "verbose") == 3 && flint::present(&m, "verbose")
+}
+
+fn test_counter_mixed_forms() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-v bob --verbose -vv")
+    return flint::count(&m, "verbose") == 4
+}
+
+fn test_flag_does_not_take_a_value() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--shout=yes bob", "greet: option --shout does not take a value") &&
+        fails(&s, "--shout= bob", "greet: option --shout does not take a value")
+}
+
+fn test_unexpected_value_payload() -> bool {
+    let s = greet_spec()
+    let a = argv("--verbose=3")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                UnexpectedValue => { }
+                _ => { return false }
+            }
+            return std::bytes_eq_str(&e.name, "--verbose") && std::bytes_eq_str(&e.value, "3") && e.command == -1 && flint::exit_status(&e) == 2
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options with a value
+// ---------------------------------------------------------------------------
+
+fn test_option_separate_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output out.txt bob")
+    return value_is(&m, "output", "out.txt") && flint::present(&m, "output") && flint::count(&m, "output") == 1
+}
+
+fn test_option_equals_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output=out.txt bob")
+    return value_is(&m, "output", "out.txt")
+}
+
+fn test_option_equals_value_keeps_later_equals() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output=a=b=c bob")
+    return value_is(&m, "output", "a=b=c")
+}
+
+fn test_short_option_separate_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-o out.txt bob")
+    return value_is(&m, "output", "out.txt")
+}
+
+fn test_short_option_attached_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-oout.txt bob")
+    return value_is(&m, "output", "out.txt")
+}
+
+fn test_short_option_equals_is_part_of_the_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-o=out.txt bob")
+    return value_is(&m, "output", "=out.txt")
+}
+
+fn test_option_absent_has_no_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    var out = std::bytes_from_str("kept")
+    return !flint::present(&m, "output") && flint::values_len(&m, "output") == 0 && !flint::value(&m, "output", &mut out) && std::bytes_eq_str(&out, "kept")
+}
+
+fn test_option_empty_value_with_equals() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output= bob")
+    return flint::present(&m, "output") && flint::values_len(&m, "output") == 1 && value_is(&m, "output", "")
+}
+
+fn test_option_empty_value_as_argument() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output '' bob")
+    return flint::present(&m, "output") && value_is(&m, "output", "") && value_is(&m, "name", "bob")
+}
+
+fn test_option_value_starting_with_dash_through_equals() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output=-x bob --tag=--shout")
+    return value_is(&m, "output", "-x") && value_is(&m, "tag", "--shout") && !flint::present(&m, "shout")
+}
+
+fn test_short_option_value_starting_with_dash_attached() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-o-x bob")
+    return value_is(&m, "output", "-x")
+}
+
+fn test_option_value_lone_dash_each_form() -> bool {
+    let s = greet_spec()
+    let long = matched(&s, "--output - bob")
+    let short = matched(&s, "-o - bob")
+    return value_is(&long, "output", "-") && value_is(&short, "output", "-")
+}
+
+fn test_option_value_that_looks_like_an_option_is_missing() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--output -s bob", "greet: option --output requires a value") &&
+        fails(&s, "--output --shout bob", "greet: option --output requires a value") &&
+        fails(&s, "-o -s bob", "greet: option -o requires a value") &&
+        fails(&s, "--output -- bob", "greet: option --output requires a value")
+}
+
+fn test_option_missing_value_at_end() -> bool {
+    let s = greet_spec()
+    return fails(&s, "bob --output", "greet: option --output requires a value") &&
+        fails(&s, "bob -o", "greet: option -o requires a value") &&
+        fails(&s, "bob -so", "greet: option -o requires a value")
+}
+
+fn test_missing_value_payload() -> bool {
+    let s = greet_spec()
+    let a = argv("bob -n")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingValue => { }
+                _ => { return false }
+            }
+            return std::bytes_eq_str(&e.name, "-n") && len(e.value) == 0 && len(e.hint) == 0
+        }
+    }
+}
+
+fn test_cluster_of_flags() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-sv bob")
+    return flint::present(&m, "shout") && flint::count(&m, "verbose") == 1
+}
+
+fn test_cluster_ending_in_option_with_next_argument() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-svo out.txt bob")
+    return flint::present(&m, "shout") && flint::present(&m, "verbose") && value_is(&m, "output", "out.txt") && value_is(&m, "name", "bob")
+}
+
+fn test_cluster_ending_in_option_with_attached_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-svoout.txt bob")
+    return flint::present(&m, "shout") && value_is(&m, "output", "out.txt")
+}
+
+fn test_cluster_value_swallows_later_letters() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-osv bob")
+    return value_is(&m, "output", "sv") && !flint::present(&m, "shout") && !flint::present(&m, "verbose")
+}
+
+fn test_cluster_with_unknown_letter() -> bool {
+    let s = greet_spec()
+    return fails(&s, "-sxv bob", "greet: unknown option -x")
+}
+
+fn test_repeated_option_collects_every_value() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--tag a bob -t b --tag=c -td")
+    return flint::values_len(&m, "tag") == 4 && flint::count(&m, "tag") == 4 &&
+        value_at_is(&m, "tag", 0, "a") && value_at_is(&m, "tag", 1, "b") &&
+        value_at_is(&m, "tag", 2, "c") && value_at_is(&m, "tag", 3, "d") &&
+        value_is(&m, "tag", "d")
+}
+
+fn test_repeated_option_absent_is_empty() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    var out: bytes = seq_new()
+    return flint::values_len(&m, "tag") == 0 && !flint::value_at(&m, "tag", 0, &mut out) && len(out) == 0
+}
+
+fn test_value_at_out_of_range() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -t a")
+    var out: bytes = seq_new()
+    return !flint::value_at(&m, "tag", 1, &mut out) && !flint::value_at(&m, "tag", -1, &mut out) &&
+        !flint::value_at(&m, "tag", 2147483647, &mut out) && len(out) == 0
+}
+
+fn test_value_appends_to_the_buffer() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -o x")
+    var out = std::bytes_from_str("name=")
+    let a = flint::value(&m, "name", &mut out)
+    std::append_str(&mut out, " output=")
+    let b = flint::value(&m, "output", &mut out)
+    return a && b && std::bytes_eq_str(&out, "name=bob output=x")
+}
+
+fn test_default_used_when_absent() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    return value_is(&m, "times", "1") && !flint::present(&m, "times") && flint::count(&m, "times") == 0 && flint::values_len(&m, "times") == 1
+}
+
+fn test_default_replaced_when_given() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -n 7")
+    return value_is(&m, "times", "7") && flint::present(&m, "times") && flint::values_len(&m, "times") == 1
+}
+
+fn test_option_given_twice() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--output a bob --output b", "greet: option --output given more than once") &&
+        fails(&s, "-oa -ob bob", "greet: option -o given more than once") &&
+        fails(&s, "-n 1 --times=2 bob", "greet: option --times given more than once")
+}
+
+fn test_duplicate_option_payload() -> bool {
+    let s = greet_spec()
+    let a = argv("--output a -o b")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                DuplicateOption => { return std::bytes_eq_str(&e.name, "-o") }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_required_option() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "deploy --to example.org")
+    return value_is(&m, "to", "example.org") &&
+        fails(&s, "deploy", "tool: missing required option --to") &&
+        fails(&s, "deploy -v", "tool: missing required option --to")
+}
+
+fn test_required_option_of_another_command_is_not_required() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "build x")
+    return flint::command_is(&m, "build") && !flint::present(&m, "to")
+}
+
+fn test_required_global_option() -> bool {
+    var s = flint::new_spec("up", "", "")
+    flint::option_required(&mut s, "token", 0, "T", "")
+    flint::command(&mut s, "push", "")
+    let m = matched(&s, "push --token=abc")
+    return value_is(&m, "token", "abc") && fails(&s, "push", "up: missing required option --token")
+}
+
+// ---------------------------------------------------------------------------
+// Unknown options and suggestions
+// ---------------------------------------------------------------------------
+
+fn test_unknown_long_option_with_suggestion() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--verbos bob", "greet: unknown option --verbos (did you mean --verbose?)") &&
+        fails(&s, "--otuput x bob", "greet: unknown option --otuput (did you mean --output?)") &&
+        fails(&s, "--dryrun bob", "greet: unknown option --dryrun (did you mean --dry-run?)")
+}
+
+fn test_unknown_long_option_without_suggestion() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--colour bob", "greet: unknown option --colour") &&
+        fails(&s, "--verb bob", "greet: unknown option --verb")
+}
+
+fn test_unknown_long_option_ambiguous_has_no_suggestion() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::flag(&mut s, "force", 0, "")
+    flint::flag(&mut s, "forge", 0, "")
+    flint::flag(&mut s, "quiet", 0, "")
+    return fails(&s, "--forc", "p: unknown option --forc") &&
+        fails(&s, "--quite", "p: unknown option --quite (did you mean --quiet?)")
+}
+
+fn test_unknown_long_option_with_value_names_only_the_option() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--outptu=file bob", "greet: unknown option --outptu (did you mean --output?)")
+}
+
+fn test_unknown_option_payload() -> bool {
+    let s = greet_spec()
+    let a = argv("--shuot=1")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                UnknownOption => { }
+                _ => { return false }
+            }
+            return std::bytes_eq_str(&e.name, "--shuot") && std::bytes_eq_str(&e.hint, "--shout") && len(e.value) == 0
+        }
+    }
+}
+
+fn test_suggestion_covers_help_and_version() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--hlep", "greet: unknown option --hlep (did you mean --help?)") &&
+        fails(&s, "--versoin", "greet: unknown option --versoin (did you mean --version?)")
+}
+
+fn test_suggestion_does_not_offer_version_without_one() -> bool {
+    let s = copy_spec()
+    return fails(&s, "--versoin", "copy: unknown option --versoin")
+}
+
+fn test_suggestion_is_limited_to_the_command_in_scope() -> bool {
+    let s = tool_spec()
+    return fails(&s, "--relase build x", "tool: unknown option --relase") &&
+        fails(&s, "build --relase x", "tool: unknown option --relase (did you mean --release?)") &&
+        fails(&s, "test --relase", "tool: unknown option --relase") &&
+        fails(&s, "test --verbse", "tool: unknown option --verbse (did you mean --verbose?)")
+}
+
+fn test_unknown_short_option() -> bool {
+    let s = greet_spec()
+    return fails(&s, "-x bob", "greet: unknown option -x") && fails(&s, "-= bob", "greet: unknown option -=")
+}
+
+fn test_long_option_with_empty_name() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--=x bob", "greet: unknown option --")
+}
+
+fn test_long_options_are_not_abbreviated() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--outp x bob", "greet: unknown option --outp (did you mean --output?)") &&
+        fails(&s, "--verb bob", "greet: unknown option --verb")
+}
+
+// ---------------------------------------------------------------------------
+// Positionals
+// ---------------------------------------------------------------------------
+
+fn test_positionals_in_order() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob hello there you")
+    return value_is(&m, "name", "bob") && value_is(&m, "greeting", "hello") &&
+        flint::values_len(&m, "extra") == 2 && value_at_is(&m, "extra", 0, "there") && value_at_is(&m, "extra", 1, "you") &&
+        flint::count(&m, "extra") == 2 && flint::present(&m, "greeting")
+}
+
+fn test_optional_positional_absent() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    return !flint::present(&m, "greeting") && no_value(&m, "greeting") && flint::values_len(&m, "extra") == 0 && !flint::present(&m, "extra")
+}
+
+fn test_missing_required_positional() -> bool {
+    let s = greet_spec()
+    let c = copy_spec()
+    return fails(&s, "", "greet: missing required argument <name>") &&
+        fails(&s, "-v --output x", "greet: missing required argument <name>") &&
+        fails(&c, "a", "copy: missing required argument <to>")
+}
+
+fn test_missing_positional_payload() -> bool {
+    let s = copy_spec()
+    let a = argv("")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingPositional => { return std::bytes_eq_str(&e.name, "from") }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_too_many_positionals() -> bool {
+    let s = copy_spec()
+    return fails(&s, "a b c", "copy: unexpected argument \"c\"") && fails(&s, "a b ''", "copy: unexpected argument \"\"")
+}
+
+fn test_too_many_positionals_payload() -> bool {
+    let s = copy_spec()
+    let a = argv("a b extra more")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooManyPositionals => { return std::bytes_eq_str(&e.value, "extra") && len(e.name) == 0 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_no_positionals_declared() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::flag(&mut s, "all", 'a', "")
+    let m = matched(&s, "-a")
+    return flint::present(&m, "all") && fails(&s, "x", "p: unexpected argument \"x\"")
+}
+
+fn test_rest_required() -> bool {
+    var s = flint::new_spec("cat", "", "")
+    flint::rest_required(&mut s, "file", "")
+    let m = matched(&s, "a b c")
+    return flint::values_len(&m, "file") == 3 && value_is(&m, "file", "c") && fails(&s, "", "cat: missing required argument <file>")
+}
+
+fn test_options_between_positionals() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -s hello --tag x there -v")
+    return value_is(&m, "name", "bob") && value_is(&m, "greeting", "hello") && value_at_is(&m, "extra", 0, "there") &&
+        flint::present(&m, "shout") && flint::present(&m, "verbose") && value_is(&m, "tag", "x")
+}
+
+fn test_double_dash_ends_options() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-s -- --shout -v --output")
+    return value_is(&m, "name", "--shout") && value_is(&m, "greeting", "-v") && value_at_is(&m, "extra", 0, "--output") &&
+        flint::count(&m, "shout") == 1 && !flint::present(&m, "verbose") && !flint::present(&m, "output")
+}
+
+fn test_second_double_dash_is_a_positional() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-- -- --")
+    return value_is(&m, "name", "--") && value_is(&m, "greeting", "--") && flint::values_len(&m, "extra") == 0
+}
+
+fn test_double_dash_alone_gives_nothing() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--", "greet: missing required argument <name>")
+}
+
+fn test_lone_dash_is_a_positional() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "- -s -")
+    return value_is(&m, "name", "-") && value_is(&m, "greeting", "-") && flint::present(&m, "shout")
+}
+
+fn test_empty_argument_is_a_positional() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "'' '' ''")
+    return flint::present(&m, "name") && value_is(&m, "name", "") && value_is(&m, "greeting", "") &&
+        flint::values_len(&m, "extra") == 1 && value_at_is(&m, "extra", 0, "")
+}
+
+// ---------------------------------------------------------------------------
+// Negative numbers
+// ---------------------------------------------------------------------------
+
+fn test_negative_number_is_a_positional() -> bool {
+    let s = copy_spec()
+    let m = matched(&s, "-5 -0.25")
+    return value_is(&m, "from", "-5") && value_is(&m, "to", "-0.25")
+}
+
+fn test_negative_number_is_an_option_value() -> bool {
+    let s = copy_spec()
+    let m = matched(&s, "--offset -12 a b")
+    return value_is(&m, "offset", "-12")
+}
+
+fn test_almost_negative_numbers_are_options() -> bool {
+    let s = copy_spec()
+    return fails(&s, "-5x b", "copy: unknown option -5") &&
+        fails(&s, "-1. b", "copy: unknown option -1") &&
+        fails(&s, "-.5 b", "copy: unknown option -.") &&
+        fails(&s, "-1.2.3 b", "copy: unknown option -1") &&
+        fails(&s, "--offset -5x a b", "copy: option --offset requires a value")
+}
+
+fn test_digit_short_option_wins_over_negative_numbers() -> bool {
+    var s = flint::new_spec("z", "", "")
+    flint::flag(&mut s, "fast", '1', "")
+    flint::flag(&mut s, "best", '9', "")
+    flint::option(&mut s, "level", 0, "N", "")
+    flint::positional_optional(&mut s, "file", "")
+    let m = matched(&s, "-19 -- -5")
+    let e = matched(&s, "--level=-3")
+    return flint::present(&m, "fast") && flint::present(&m, "best") && value_is(&m, "file", "-5") &&
+        value_is(&e, "level", "-3") &&
+        fails(&s, "-5", "z: unknown option -5") &&
+        fails(&s, "--level -3", "z: option --level requires a value")
+}
+
+fn test_digit_short_option_of_a_command_applies_after_its_name() -> bool {
+    var s = flint::new_spec("z", "", "")
+    flint::command(&mut s, "pack", "")
+    flint::flag(&mut s, "fast", '1', "")
+    flint::rest(&mut s, "file", "")
+    flint::command(&mut s, "sum", "")
+    flint::rest(&mut s, "n", "")
+    let p = matched(&s, "pack -1")
+    let q = matched(&s, "sum -1 -2")
+    return flint::present(&p, "fast") && flint::values_len(&p, "file") == 0 &&
+        flint::values_len(&q, "n") == 2 && value_at_is(&q, "n", 0, "-1")
+}
+
+// ---------------------------------------------------------------------------
+// Help and version
+// ---------------------------------------------------------------------------
+
+fn test_help_long_and_short() -> bool {
+    let s = greet_spec()
+    return outcome_code(&s, "--help") == 100 && outcome_code(&s, "-h") == 100
+}
+
+fn test_help_needs_nothing_else() -> bool {
+    let s = tool_spec()
+    // No name, no command, no required option: help still comes back.
+    let g = greet_spec()
+    return outcome_code(&g, "-s --help") == 100 && outcome_code(&s, "--help") == 100 && outcome_code(&s, "deploy --help") == 103
+}
+
+fn test_help_in_a_cluster() -> bool {
+    let s = greet_spec()
+    return outcome_code(&s, "-vh") == 100 && outcome_code(&s, "-hx") == 100
+}
+
+fn test_help_after_double_dash_is_a_positional() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "-- --help -h")
+    return value_is(&m, "name", "--help") && value_is(&m, "greeting", "-h")
+}
+
+fn test_help_as_value_each_form() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "--output=--help bob --tag=-h -th")
+    return value_is(&m, "output", "--help") && value_at_is(&m, "tag", 0, "-h") && value_at_is(&m, "tag", 1, "h")
+}
+
+fn test_first_of_help_and_error_wins() -> bool {
+    let s = greet_spec()
+    return outcome_code(&s, "--help --nonsense") == 100 &&
+        fails(&s, "--nonsense --help", "greet: unknown option --nonsense") &&
+        outcome_code(&s, "--version --help") == 200 && outcome_code(&s, "--help --version") == 100
+}
+
+fn test_help_does_not_take_a_value() -> bool {
+    let s = greet_spec()
+    return fails(&s, "--help=all", "greet: option --help does not take a value") &&
+        fails(&s, "--version=1", "greet: option --version does not take a value")
+}
+
+fn test_version_long_and_short() -> bool {
+    let s = greet_spec()
+    let t = tool_spec()
+    return outcome_code(&s, "--version") == 200 && outcome_code(&s, "-V") == 200 &&
+        outcome_code(&t, "build -V") == 200 && outcome_code(&t, "--version") == 200
+}
+
+fn test_version_is_off_without_a_version() -> bool {
+    let s = copy_spec()
+    return fails(&s, "--version", "copy: unknown option --version") && fails(&s, "-V", "copy: unknown option -V") &&
+        outcome_code(&s, "-h") == 100
+}
+
+fn test_declared_short_h_and_v_replace_the_automatic_ones() -> bool {
+    var s = flint::new_spec("ls", "", "1.0")
+    flint::flag(&mut s, "human", 'h', "")
+    flint::flag(&mut s, "verify", 'V', "")
+    let m = matched(&s, "-hV")
+    return flint::present(&m, "human") && flint::present(&m, "verify") &&
+        outcome_code(&s, "--help") == 100 && outcome_code(&s, "--version") == 200
+}
+
+fn test_help_for_a_command() -> bool {
+    let s = tool_spec()
+    return outcome_code(&s, "build --help") == 101 && outcome_code(&s, "test -h") == 102 &&
+        outcome_code(&s, "-v --help build") == 100 && outcome_code(&s, "build x -vh") == 101
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+fn test_command_with_its_own_arguments() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "build --release x")
+    var name: bytes = seq_new()
+    return flint::command_index(&m) == 0 && flint::command_is(&m, "build") && !flint::command_is(&m, "test") &&
+        flint::command_name(&m, &mut name) && std::bytes_eq_str(&name, "build") &&
+        flint::present(&m, "release") && value_is(&m, "target", "x")
+}
+
+fn test_second_and_third_commands() -> bool {
+    let s = tool_spec()
+    let t = matched(&s, "test -f net a b")
+    let d = matched(&s, "deploy --to=h")
+    return flint::command_index(&t) == 1 && value_is(&t, "filter", "net") && flint::values_len(&t, "names") == 2 &&
+        flint::command_index(&d) == 2 && flint::command_is(&d, "deploy")
+}
+
+fn test_no_commands_means_no_command() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    var name = std::bytes_from_str("kept")
+    return flint::command_index(&m) == -1 && !flint::command_is(&m, "") && !flint::command_is(&m, "bob") &&
+        !flint::command_name(&m, &mut name) && std::bytes_eq_str(&name, "kept")
+}
+
+fn test_global_options_before_and_after_the_command() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "-v --config a.toml build x -vv")
+    let n = matched(&s, "build -c b.toml x")
+    return flint::count(&m, "verbose") == 3 && value_is(&m, "config", "a.toml") && value_is(&n, "config", "b.toml")
+}
+
+fn test_global_option_twice_across_the_command() -> bool {
+    let s = tool_spec()
+    return fails(&s, "-c a build -c b x", "tool: option -c given more than once")
+}
+
+fn test_command_option_before_the_command_is_unknown() -> bool {
+    let s = tool_spec()
+    return fails(&s, "--release build x", "tool: unknown option --release") &&
+        fails(&s, "-r build x", "tool: unknown option -r")
+}
+
+fn test_command_option_of_another_command_is_unknown() -> bool {
+    let s = tool_spec()
+    return fails(&s, "test --release", "tool: unknown option --release") && fails(&s, "test -j 2", "tool: unknown option -j")
+}
+
+fn test_unknown_command_with_suggestion() -> bool {
+    let s = tool_spec()
+    return fails(&s, "biuld x", "tool: unknown command \"biuld\" (did you mean \"build\"?)") &&
+        fails(&s, "deply", "tool: unknown command \"deply\" (did you mean \"deploy\"?)")
+}
+
+fn test_unknown_command_without_suggestion() -> bool {
+    let s = tool_spec()
+    return fails(&s, "install x", "tool: unknown command \"install\"") && fails(&s, "''", "tool: unknown command \"\"") &&
+        fails(&s, "Build x", "tool: unknown command \"Build\" (did you mean \"build\"?)")
+}
+
+fn test_unknown_command_payload() -> bool {
+    let s = tool_spec()
+    let a = argv("-v tset")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                UnknownCommand => { }
+                _ => { return false }
+            }
+            return std::bytes_eq_str(&e.name, "tset") && std::bytes_eq_str(&e.hint, "test") && e.command == -1 && flint::exit_status(&e) == 2
+        }
+    }
+}
+
+fn test_missing_command() -> bool {
+    let s = tool_spec()
+    return fails(&s, "", "tool: missing command") && fails(&s, "-v -c x", "tool: missing command") && fails(&s, "--", "tool: missing command")
+}
+
+fn test_command_defaults() -> bool {
+    let s = tool_spec()
+    let b = matched(&s, "build x")
+    let c = matched(&s, "build x -j9")
+    return value_is(&b, "jobs", "4") && !flint::present(&b, "jobs") && value_is(&c, "jobs", "9") && flint::values_len(&c, "jobs") == 1
+}
+
+fn test_names_of_other_commands_are_not_visible() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "test a")
+    return no_value(&m, "jobs") && flint::values_len(&m, "jobs") == 0 && !flint::present(&m, "target") && flint::count(&m, "release") == 0
+}
+
+fn test_same_name_in_two_commands() -> bool {
+    var s = flint::new_spec("vc", "", "")
+    flint::command(&mut s, "add", "")
+    flint::option_default(&mut s, "mode", 'm', "M", "plain", "")
+    flint::positional(&mut s, "path", "")
+    flint::command(&mut s, "rm", "")
+    flint::option_default(&mut s, "mode", 'm', "M", "careful", "")
+    flint::positional(&mut s, "path", "")
+    let a = matched(&s, "add x")
+    let r = matched(&s, "rm y")
+    let f = matched(&s, "rm -m fast y")
+    return value_is(&a, "mode", "plain") && value_is(&a, "path", "x") && value_is(&r, "mode", "careful") &&
+        value_is(&r, "path", "y") && value_is(&f, "mode", "fast")
+}
+
+fn test_command_after_double_dash() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "-- build --release")
+    return flint::command_is(&m, "build") && value_is(&m, "target", "--release") && !flint::present(&m, "release")
+}
+
+fn test_command_name_is_matched_once() -> bool {
+    let s = tool_spec()
+    let m = matched(&s, "test build test")
+    return flint::command_is(&m, "test") && flint::values_len(&m, "names") == 2 && value_at_is(&m, "names", 0, "build")
+}
+
+fn test_error_carries_the_command_index() -> bool {
+    let s = tool_spec()
+    let a = argv("build")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingPositional => { return e.command == 0 && std::bytes_eq_str(&e.name, "target") }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_command_too_many_positionals() -> bool {
+    let s = tool_spec()
+    return fails(&s, "build x y", "tool: unexpected argument \"y\"") && fails(&s, "deploy --to h x", "tool: unexpected argument \"x\"")
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+fn test_number_plain() -> bool {
+    return offset_reads("42", "42") && offset_reads("0", "0") && offset_reads("-17", "-17")
+}
+
+fn test_number_sign_and_leading_zeros() -> bool {
+    return offset_reads("+5", "5") && offset_reads("-0", "0") && offset_reads("+0", "0") &&
+        offset_reads("007", "7") && offset_reads("-00012", "-12") &&
+        offset_reads("00000000000000000000000000000000000000001", "1")
+}
+
+fn test_number_i64_boundaries() -> bool {
+    return offset_reads("9223372036854775807", "9223372036854775807") &&
+        offset_reads("-9223372036854775808", "-9223372036854775808") &&
+        offset_reads("+9223372036854775807", "9223372036854775807") &&
+        offset_reads("9223372036854775806", "9223372036854775806") &&
+        offset_reads("-9223372036854775807", "-9223372036854775807")
+}
+
+fn test_number_beyond_i64_is_out_of_range() -> bool {
+    return offset_reads("9223372036854775808", "copy: number \"9223372036854775808\" for --offset is out of range (-9223372036854775808 to 9223372036854775807)") &&
+        offset_reads("-9223372036854775809", "copy: number \"-9223372036854775809\" for --offset is out of range (-9223372036854775808 to 9223372036854775807)") &&
+        offset_reads("99999999999999999999999999", "copy: number \"99999999999999999999999999\" for --offset is out of range (-9223372036854775808 to 9223372036854775807)") &&
+        offset_reads("18446744073709551616", "copy: number \"18446744073709551616\" for --offset is out of range (-9223372036854775808 to 9223372036854775807)")
+}
+
+fn test_number_malformed() -> bool {
+    return offset_reads("abc", "copy: invalid number \"abc\" for --offset") &&
+        offset_reads("", "copy: invalid number \"\" for --offset") &&
+        offset_reads("-", "copy: invalid number \"-\" for --offset") &&
+        offset_reads("+", "copy: invalid number \"+\" for --offset") &&
+        offset_reads("1.5", "copy: invalid number \"1.5\" for --offset") &&
+        offset_reads("12x", "copy: invalid number \"12x\" for --offset") &&
+        offset_reads("--1", "copy: invalid number \"--1\" for --offset") &&
+        offset_reads("1_000", "copy: invalid number \"1_000\" for --offset") &&
+        offset_reads("0x10", "copy: invalid number \"0x10\" for --offset")
+}
+
+fn test_number_range_is_inclusive() -> bool {
+    let s = greet_spec()
+    let low = matched(&s, "bob -n 1")
+    let high = matched(&s, "bob -n 64")
+    let under = matched(&s, "bob -n 0")
+    let over = matched(&s, "bob -n 65")
+    let a = number_or_message(&s, &low, "times", 1, 64)
+    let b = number_or_message(&s, &high, "times", 1, 64)
+    let c = number_or_message(&s, &under, "times", 1, 64)
+    let d = number_or_message(&s, &over, "times", 1, 64)
+    return std::bytes_eq_str(&a, "1") && std::bytes_eq_str(&b, "64") &&
+        std::bytes_eq_str(&c, "greet: number \"0\" for --times is out of range (1 to 64)") &&
+        std::bytes_eq_str(&d, "greet: number \"65\" for --times is out of range (1 to 64)")
+}
+
+fn test_number_range_of_one_value_and_empty_range() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -n 5")
+    let exact = number_or_message(&s, &m, "times", 5, 5)
+    let empty = number_or_message(&s, &m, "times", 6, 4)
+    return std::bytes_eq_str(&exact, "5") && std::bytes_eq_str(&empty, "greet: number \"5\" for --times is out of range (6 to 4)")
+}
+
+fn test_number_error_payload() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -n 100")
+    match flint::value_i64(&m, "times", -3, 9) {
+        Ok(v) => { return false }
+        Err(e) => {
+            match e.kind {
+                OutOfRange => { }
+                _ => { return false }
+            }
+            return std::bytes_eq_str(&e.name, "--times") && std::bytes_eq_str(&e.value, "100") && e.low == -3 && e.high == 9 && flint::exit_status(&e) == 2
+        }
+    }
+}
+
+fn test_number_from_default() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    let got = number_or_message(&s, &m, "times", 0, 100)
+    return std::bytes_eq_str(&got, "1")
+}
+
+fn test_number_of_absent_option() -> bool {
+    let s = copy_spec()
+    let m = matched(&s, "a b")
+    let got = number_or_message(&s, &m, "offset", 0, 100)
+    return std::bytes_eq_str(&got, "copy: missing required option --offset")
+}
+
+fn test_number_of_undeclared_name() -> bool {
+    let s = copy_spec()
+    let m = matched(&s, "a b")
+    match flint::value_i64(&m, "ofset", 0, 100) {
+        Ok(v) => { return false }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            flint::render_error(&s, &e, &mut msg)
+            return std::bytes_eq_str(&msg, "copy: bad spec: no option or positional named \"ofset\"\n") && flint::exit_status(&e) == 70
+        }
+    }
+}
+
+fn test_number_from_positional() -> bool {
+    let s = copy_spec()
+    let m = matched(&s, "-12 twelve")
+    let a = number_or_message(&s, &m, "from", -100, 100)
+    let b = number_or_message(&s, &m, "to", -100, 100)
+    let c = number_or_message(&s, &m, "from", 0, 100)
+    return std::bytes_eq_str(&a, "-12") && std::bytes_eq_str(&b, "copy: invalid number \"twelve\" for <to>") &&
+        std::bytes_eq_str(&c, "copy: number \"-12\" for <from> is out of range (0 to 100)")
+}
+
+fn test_number_of_absent_positional() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob")
+    let got = number_or_message(&s, &m, "greeting", 0, 9)
+    return std::bytes_eq_str(&got, "greet: missing required argument <greeting>")
+}
+
+fn test_number_at_index() -> bool {
+    let s = greet_spec()
+    let m = matched(&s, "bob -t 10 -t x -t 30")
+    var total: i64 = 0
+    match flint::value_at_i64(&m, "tag", 0, 0, 100) {
+        Ok(v) => { total += v }
+        Err(e) => { return false }
+    }
+    match flint::value_at_i64(&m, "tag", 2, 0, 100) {
+        Ok(v) => { total += v }
+        Err(e) => { return false }
+    }
+    match flint::value_at_i64(&m, "tag", 1, 0, 100) {
+        Ok(v) => { return false }
+        Err(e) => {
+            match e.kind {
+                InvalidNumber => { }
+                _ => { return false }
+            }
+        }
+    }
+    match flint::value_at_i64(&m, "tag", 3, 0, 100) {
+        Ok(v) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingOption => { }
+                _ => { return false }
+            }
+        }
+    }
+    match flint::value_at_i64(&m, "tag", -1, 0, 100) {
+        Ok(v) => { return false }
+        Err(e) => { }
+    }
+    // `value_i64` reads the last value.
+    let last = number_or_message(&s, &m, "tag", 0, 100)
+    return total == 40 && std::bytes_eq_str(&last, "30")
+}
+
+// ---------------------------------------------------------------------------
+// Bytes: not UTF-8, control bytes, long arguments
+// ---------------------------------------------------------------------------
+
+fn test_non_utf8_values_are_kept_unchanged() -> bool {
+    let s = greet_spec()
+    var a: [bytes] = seq_new()
+    var name: bytes = seq_new()
+    push(name, 255)
+    push(name, 0)
+    push(name, 128)
+    push(name, 'x')
+    var opt = std::bytes_from_str("--output=")
+    push(opt, 192)
+    push(opt, 10)
+    push(a, std::clone_bytes(&name))
+    push(a, opt)
+    let m = matched_args(&s, &a)
+    var got: bytes = seq_new()
+    var out: bytes = seq_new()
+    let x = flint::value(&m, "name", &mut got)
+    let y = flint::value(&m, "output", &mut out)
+    return x && y && std::bytes_eq(&got, &name) && len(out) == 2 && out[0] == 192 && out[1] == 10
+}
+
+fn test_non_utf8_option_name_is_escaped_in_the_message() -> bool {
+    let s = greet_spec()
+    var a: [bytes] = seq_new()
+    var opt = std::bytes_from_str("--na")
+    push(opt, 255)
+    push(opt, 'e')
+    push(a, opt)
+    let got = failure_args(&s, &a)
+    return same_text(&got, &std::bytes_from_str("greet: unknown option --na\\xffe"))
+}
+
+fn test_non_utf8_short_option_is_escaped_in_the_message() -> bool {
+    let s = greet_spec()
+    var a: [bytes] = seq_new()
+    var opt = std::bytes_from_str("-s")
+    push(opt, 200)
+    push(a, opt)
+    let got = failure_args(&s, &a)
+    return same_text(&got, &std::bytes_from_str("greet: unknown option -\\xc8"))
+}
+
+fn test_control_bytes_are_escaped_in_the_message() -> bool {
+    let s = copy_spec()
+    var a = argv("a b")
+    var extra: bytes = seq_new()
+    push(extra, 'x')
+    push(extra, 10)
+    push(extra, 27)
+    push(extra, 0)
+    push(extra, 127)
+    push(extra, 'y')
+    push(a, extra)
+    let got = failure_args(&s, &a)
+    return same_text(&got, &std::bytes_from_str("copy: unexpected argument \"x\\x0a\\x1b\\x00\\x7fy\""))
+}
+
+fn test_utf8_is_shown_as_it_is() -> bool {
+    let s = tool_spec()
+    return fails(&s, "bâtir", "tool: unknown command \"bâtir\"") && fails(&s, "--naïve", "tool: unknown option --naïve")
+}
+
+fn test_long_value_is_cut_in_the_message() -> bool {
+    let s = copy_spec()
+    var a = argv("a b")
+    var extra: bytes = seq_new()
+    for i in 0..100 {
+        push(extra, 'z')
+    }
+    push(a, extra)
+    let got = failure_args(&s, &a)
+    var want = std::bytes_from_str("copy: unexpected argument \"")
+    for i in 0..64 {
+        push(want, 'z')
+    }
+    std::append_str(&mut want, "...\"")
+    return same_text(&got, &want)
+}
+
+fn test_value_of_64_bytes_is_not_cut() -> bool {
+    let s = copy_spec()
+    var a = argv("a b")
+    var extra: bytes = seq_new()
+    for i in 0..64 {
+        push(extra, 'z')
+    }
+    push(a, std::clone_bytes(&extra))
+    let got = failure_args(&s, &a)
+    var want = std::bytes_from_str("copy: unexpected argument \"")
+    std::append_bytes(&mut want, &extra)
+    push(want, '"')
+    return same_text(&got, &want)
+}
+
+fn test_long_value_is_cut_between_utf8_characters() -> bool {
+    let s = copy_spec()
+    var a = argv("a b")
+    // 63 ASCII bytes, then two-byte characters: byte 64 would split one.
+    var extra: bytes = seq_new()
+    for i in 0..63 {
+        push(extra, 'z')
+    }
+    for i in 0..10 {
+        std::append_str(&mut extra, "é")
+    }
+    push(a, extra)
+    let got = failure_args(&s, &a)
+    var want = std::bytes_from_str("copy: unexpected argument \"")
+    for i in 0..63 {
+        push(want, 'z')
+    }
+    std::append_str(&mut want, "...\"")
+    return same_text(&got, &want)
+}
+
+fn test_very_long_arguments() -> bool {
+    let s = greet_spec()
+    var big: bytes = seq_new()
+    for i in 0..300000 {
+        push(big, ('a' + (i % 26)) as u8)
+    }
+    var opt = std::bytes_from_str("--output=")
+    std::append_bytes(&mut opt, &big)
+    var a: [bytes] = seq_new()
+    push(a, std::clone_bytes(&big))
+    push(a, opt)
+    push(a, std::bytes_from_str("-t"))
+    push(a, std::clone_bytes(&big))
+    let m = matched_args(&s, &a)
+    var name: bytes = seq_new()
+    var out: bytes = seq_new()
+    var tag: bytes = seq_new()
+    let x = flint::value(&m, "name", &mut name)
+    let y = flint::value(&m, "output", &mut out)
+    let z = flint::value(&m, "tag", &mut tag)
+    return x && y && z && std::bytes_eq(&name, &big) && std::bytes_eq(&out, &big) && std::bytes_eq(&tag, &big)
+}
+
+fn test_very_long_unknown_option() -> bool {
+    let s = greet_spec()
+    var opt = std::bytes_from_str("--")
+    for i in 0..300000 {
+        push(opt, 'v')
+    }
+    var a: [bytes] = seq_new()
+    push(a, opt)
+    let got = failure_args(&s, &a)
+    var want = std::bytes_from_str("greet: unknown option --")
+    for i in 0..62 {
+        push(want, 'v')
+    }
+    std::append_str(&mut want, "...")
+    return same_text(&got, &want)
+}
+
+fn test_very_long_cluster() -> bool {
+    let s = greet_spec()
+    var opt = std::bytes_from_str("-")
+    for i in 0..100000 {
+        push(opt, 'v')
+    }
+    var a: [bytes] = seq_new()
+    push(a, opt)
+    push(a, std::bytes_from_str("bob"))
+    let m = matched_args(&s, &a)
+    return flint::count(&m, "verbose") == 100000
+}
+
+fn test_many_arguments() -> bool {
+    let s = greet_spec()
+    var a: [bytes] = seq_new()
+    push(a, std::bytes_from_str("bob"))
+    push(a, std::bytes_from_str("hi"))
+    for i in 0..20000 {
+        push(a, std::bytes_from_str("w"))
+        push(a, std::bytes_from_str("-tx"))
+    }
+    let m = matched_args(&s, &a)
+    return flint::values_len(&m, "extra") == 20000 && flint::values_len(&m, "tag") == 20000
+}
+
+fn test_no_arguments_at_all() -> bool {
+    var s = flint::new_spec("true", "", "")
+    let m = matched(&s, "")
+    return flint::command_index(&m) == -1 && !flint::present(&m, "anything")
+}
+
+// ---------------------------------------------------------------------------
+// Checking the spec
+// ---------------------------------------------------------------------------
+
+fn test_valid_specs() -> bool {
+    let g = greet_spec()
+    let t = tool_spec()
+    let c = copy_spec()
+    return fault_is_valid(&g) && fault_is_valid(&t) && fault_is_valid(&c)
+}
+
+fn fault_is_valid(s: &Spec) -> bool {
+    let got = spec_fault(s)
+    return std::bytes_eq_str(&got, "valid")
+}
+
+fn test_spec_empty_program_name() -> bool {
+    let s = flint::new_spec("", "about", "1")
+    return fault_is(&s, "bad spec: empty name")
+}
+
+fn test_spec_empty_option_name() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::flag(&mut s, "", 'x', "")
+    return fault_is(&s, "p: bad spec: empty name")
+}
+
+fn test_spec_empty_positional_and_command_names() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::positional(&mut s, "", "")
+    var t = flint::new_spec("p", "", "")
+    flint::command(&mut t, "", "")
+    return fault_is(&s, "p: bad spec: empty name") && fault_is(&t, "p: bad spec: empty name")
+}
+
+fn test_spec_empty_value_name() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::option(&mut s, "out", 'o', "", "")
+    return fault_is(&s, "p: bad spec: empty name \"out\"")
+}
+
+fn test_spec_bad_names() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "--verbose", 0, "")
+    var b = flint::new_spec("p", "", "")
+    flint::option(&mut b, "out=put", 0, "X", "")
+    var c = flint::new_spec("p", "", "")
+    flint::positional(&mut c, "two words", "")
+    var d = flint::new_spec("p", "", "")
+    flint::command(&mut d, "-x", "")
+    var e = flint::new_spec("p", "", "")
+    flint::flag(&mut e, "naïve", 0, "")
+    return fault_is(&a, "p: bad spec: invalid name \"--verbose\"") && fault_is(&b, "p: bad spec: invalid name \"out=put\"") &&
+        fault_is(&c, "p: bad spec: invalid name \"two words\"") && fault_is(&d, "p: bad spec: invalid name \"-x\"") &&
+        fault_is(&e, "p: bad spec: invalid name \"naïve\"")
+}
+
+fn test_spec_bad_short() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "all", '-', "")
+    var b = flint::new_spec("p", "", "")
+    flint::flag(&mut b, "all", ' ', "")
+    var c = flint::new_spec("p", "", "")
+    flint::flag(&mut c, "all", '=', "")
+    var d = flint::new_spec("p", "", "")
+    flint::flag(&mut d, "all", 200, "")
+    return fault_is(&a, "p: bad spec: invalid short option \"--\"") && fault_is(&b, "p: bad spec: invalid short option \"- \"") &&
+        fault_is(&c, "p: bad spec: invalid short option \"-=\"") && fault_is(&d, "p: bad spec: invalid short option \"-\\xc8\"")
+}
+
+fn test_spec_reserved_names() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "help", 0, "")
+    var b = flint::new_spec("p", "", "")
+    flint::option(&mut b, "version", 0, "V", "")
+    // A positional may use either name: it is never written with dashes.
+    var c = flint::new_spec("p", "", "")
+    flint::positional(&mut c, "version", "")
+    return fault_is(&a, "p: bad spec: reserved option name \"help\"") && fault_is(&b, "p: bad spec: reserved option name \"version\"") &&
+        fault_is_valid(&c)
+}
+
+fn test_spec_duplicate_long_name() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "all", 'a', "")
+    flint::option(&mut a, "all", 'b', "X", "")
+    var b = flint::new_spec("p", "", "")
+    flint::flag(&mut b, "file", 0, "")
+    flint::positional(&mut b, "file", "")
+    return fault_is(&a, "p: bad spec: duplicate name \"all\"") && fault_is(&b, "p: bad spec: duplicate name \"file\"")
+}
+
+fn test_spec_duplicate_short_name() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "all", 'a', "")
+    flint::flag(&mut a, "any", 'a', "")
+    return fault_is(&a, "p: bad spec: duplicate short option \"-a\"")
+}
+
+fn test_spec_duplicate_between_root_and_command() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::flag(&mut a, "verbose", 'v', "")
+    flint::command(&mut a, "run", "")
+    flint::flag(&mut a, "verbose", 0, "")
+    var b = flint::new_spec("p", "", "")
+    flint::flag(&mut b, "verbose", 'v', "")
+    flint::command(&mut b, "run", "")
+    flint::flag(&mut b, "version-check", 'v', "")
+    return fault_is(&a, "p: bad spec: duplicate name \"verbose\"") && fault_is(&b, "p: bad spec: duplicate short option \"-v\"")
+}
+
+fn test_spec_duplicate_command() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::command(&mut a, "run", "")
+    flint::command(&mut a, "walk", "")
+    flint::command(&mut a, "run", "")
+    return fault_is(&a, "p: bad spec: duplicate command \"run\"")
+}
+
+fn test_spec_required_positional_after_optional() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::positional_optional(&mut a, "first", "")
+    flint::positional(&mut a, "second", "")
+    var b = flint::new_spec("p", "", "")
+    flint::positional_optional(&mut b, "first", "")
+    flint::rest_required(&mut b, "others", "")
+    return fault_is(&a, "p: bad spec: required positional after an optional one \"second\"") &&
+        fault_is(&b, "p: bad spec: required positional after an optional one \"others\"")
+}
+
+fn test_spec_positional_after_rest() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::rest(&mut a, "files", "")
+    flint::positional_optional(&mut a, "last", "")
+    var b = flint::new_spec("p", "", "")
+    flint::rest_required(&mut b, "files", "")
+    flint::positional(&mut b, "dest", "")
+    return fault_is(&a, "p: bad spec: positional after a rest positional \"last\"") &&
+        fault_is(&b, "p: bad spec: positional after a rest positional \"dest\"")
+}
+
+fn test_spec_positional_rules_are_per_command() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::command(&mut a, "one", "")
+    flint::positional_optional(&mut a, "x", "")
+    flint::rest(&mut a, "xs", "")
+    flint::command(&mut a, "two", "")
+    flint::positional(&mut a, "y", "")
+    return fault_is_valid(&a)
+}
+
+fn test_spec_root_positional_with_commands() -> bool {
+    var a = flint::new_spec("p", "", "")
+    flint::positional(&mut a, "file", "")
+    flint::command(&mut a, "run", "")
+    return fault_is(&a, "p: bad spec: positional on a program that has commands \"file\"")
+}
+
+fn test_bad_spec_payload_and_exit_status() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::command(&mut s, "run", "")
+    flint::flag(&mut s, "x", 'x', "")
+    flint::flag(&mut s, "y", 'x', "")
+    let a = argv("run")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            if flint::exit_status(&e) != 70 || e.command != 0 || !std::bytes_eq_str(&e.name, "-x") {
+                return false
+            }
+            match e.kind {
+                BadSpec(fault) => {
+                    match fault {
+                        DuplicateShort => { return true }
+                        _ => { return false }
+                    }
+                }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_bad_spec_still_renders_help() -> bool {
+    var s = flint::new_spec("", "", "")
+    flint::flag(&mut s, "", 0, "")
+    flint::option(&mut s, "x", '-', "", "")
+    flint::rest(&mut s, "r", "")
+    flint::positional(&mut s, "p", "")
+    flint::command(&mut s, "", "")
+    var out: bytes = seq_new()
+    flint::render_help(&s, -1, &mut out)
+    flint::render_help(&s, 0, &mut out)
+    flint::render_version(&s, &mut out)
+    return len(out) > 0
+}
+
+// ---------------------------------------------------------------------------
+// Help text and version text
+// ---------------------------------------------------------------------------
+
+fn test_render_version() -> bool {
+    let s = greet_spec()
+    var out = std::bytes_from_str(">")
+    flint::render_version(&s, &mut out)
+    return std::bytes_eq_str(&out, ">greet 1.2.0\n")
+}
+
+fn test_render_error_appends_one_line() -> bool {
+    let s = greet_spec()
+    let a = argv("--nope")
+    match flint::parse(&s, &a) {
+        Ok(o) => { return false }
+        Err(e) => {
+            var out = std::bytes_from_str(">")
+            flint::render_error(&s, &e, &mut out)
+            flint::render_error(&s, &e, &mut out)
+            return std::bytes_eq_str(&out, ">greet: unknown option --nope\ngreet: unknown option --nope\n")
+        }
+    }
+}
+
+fn test_help_text_without_commands() -> bool {
+    let s = greet_spec()
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: greet [OPTIONS] <name> [greeting] [extra]...")
+    line(&mut w, "")
+    line(&mut w, "Print a greeting.")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  <name>      Who to greet")
+    line(&mut w, "  [greeting]  What to say")
+    line(&mut w, "  [extra]...  More words")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -s, --shout          Print in capitals")
+    line(&mut w, "  -v, --verbose...     Say more")
+    line(&mut w, "  -o, --output <FILE>  Write to FILE")
+    line(&mut w, "  -n, --times <N>      How many times [default: 1]")
+    line(&mut w, "  -t, --tag <TAG>...   Add a tag")
+    line(&mut w, "      --dry-run        Do nothing")
+    line(&mut w, "  -h, --help           Print help")
+    line(&mut w, "  -V, --version        Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_of_the_root_with_commands() -> bool {
+    let s = tool_spec()
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: tool [OPTIONS] <COMMAND>")
+    line(&mut w, "")
+    line(&mut w, "A build tool.")
+    line(&mut w, "")
+    line(&mut w, "Commands:")
+    line(&mut w, "  build   Compile the project")
+    line(&mut w, "  test    Run the tests")
+    line(&mut w, "  deploy  Upload the build")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -v, --verbose...     More output")
+    line(&mut w, "  -c, --config <FILE>  Configuration file")
+    line(&mut w, "  -h, --help           Print help")
+    line(&mut w, "  -V, --version        Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_of_a_command() -> bool {
+    let s = tool_spec()
+    var got: bytes = seq_new()
+    flint::render_help(&s, 0, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: tool build [OPTIONS] <target>")
+    line(&mut w, "")
+    line(&mut w, "Compile the project")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  <target>  What to build")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -r, --release   Optimise")
+    line(&mut w, "  -j, --jobs <N>  Parallel jobs [default: 4]")
+    line(&mut w, "  -h, --help      Print help")
+    line(&mut w, "")
+    line(&mut w, "Global options:")
+    line(&mut w, "  -v, --verbose...     More output")
+    line(&mut w, "  -c, --config <FILE>  Configuration file")
+    line(&mut w, "  -V, --version        Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_of_a_command_with_a_required_option() -> bool {
+    let s = tool_spec()
+    var got: bytes = seq_new()
+    flint::render_help(&s, 2, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: tool deploy [OPTIONS] --to <HOST>")
+    line(&mut w, "")
+    line(&mut w, "Upload the build")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --to <HOST>  Where to upload")
+    line(&mut w, "  -h, --help       Print help")
+    line(&mut w, "")
+    line(&mut w, "Global options:")
+    line(&mut w, "  -v, --verbose...     More output")
+    line(&mut w, "  -c, --config <FILE>  Configuration file")
+    line(&mut w, "  -V, --version        Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_of_a_command_with_rest() -> bool {
+    let s = tool_spec()
+    var got: bytes = seq_new()
+    flint::render_help(&s, 1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: tool test [OPTIONS] [names]...")
+    line(&mut w, "")
+    line(&mut w, "Run the tests")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  [names]...  Tests to run")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -f, --filter <TEXT>  Only tests whose name contains TEXT")
+    line(&mut w, "  -h, --help           Print help")
+    line(&mut w, "")
+    line(&mut w, "Global options:")
+    line(&mut w, "  -v, --verbose...     More output")
+    line(&mut w, "  -c, --config <FILE>  Configuration file")
+    line(&mut w, "  -V, --version        Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_minimal() -> bool {
+    let s = flint::new_spec("true", "", "")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: true [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -h, --help  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_command_index_out_of_range_is_the_root() -> bool {
+    let s = tool_spec()
+    var root: bytes = seq_new()
+    var high: bytes = seq_new()
+    var low: bytes = seq_new()
+    flint::render_help(&s, -1, &mut root)
+    flint::render_help(&s, 3, &mut high)
+    flint::render_help(&s, -7, &mut low)
+    return std::bytes_eq(&root, &high) && std::bytes_eq(&root, &low)
+}
+
+fn test_help_text_is_appended_and_repeatable() -> bool {
+    let s = tool_spec()
+    var once: bytes = seq_new()
+    flint::render_help(&s, 0, &mut once)
+    var twice = std::bytes_from_str("#\n")
+    flint::render_help(&s, 0, &mut twice)
+    flint::render_help(&s, 0, &mut twice)
+    var want = std::bytes_from_str("#\n")
+    std::append_bytes(&mut want, &once)
+    std::append_bytes(&mut want, &once)
+    return same_text(&twice, &want)
+}
+
+fn test_help_text_wraps_at_80_columns() -> bool {
+    var s = flint::new_spec("wrap", "A description that is long enough to need more than one line of eighty columns when it is printed.", "")
+    flint::option_default(&mut s, "colour", 0, "WHEN", "auto", "When to colour the output: always, never, or auto, which colours only when writing to a terminal")
+    flint::flag(&mut s, "quiet", 'q', "")
+    flint::positional(&mut s, "input", "The   file\tto read,\nor - for standard input")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: wrap [OPTIONS] <input>")
+    line(&mut w, "")
+    line(&mut w, "A description that is long enough to need more than one line of eighty columns")
+    line(&mut w, "when it is printed.")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  <input>  The file to read, or - for standard input")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --colour <WHEN>  When to colour the output: always, never, or auto, which")
+    line(&mut w, "                       colours only when writing to a terminal [default: auto]")
+    line(&mut w, "  -q, --quiet")
+    line(&mut w, "  -h, --help           Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_lines_fit_80_columns() -> bool {
+    var s = flint::new_spec("fit", "word word word word word word word word word word word word word word word word word word word word word", "1")
+    flint::option(&mut s, "alpha", 'a', "VALUE", "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty")
+    flint::command(&mut s, "go", "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv ww xx yy zz aa bb cc dd ee ff gg hh ii jj")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    flint::render_help(&s, 0, &mut got)
+    var width = 0
+    var lines = 0
+    var full = 0
+    for c in &got {
+        if *c == '\n' {
+            if width > 80 {
+                return false
+            }
+            if width > 70 {
+                full += 1
+            }
+            width = 0
+            lines += 1
+        } else {
+            width += 1
+        }
+    }
+    return lines > 20 && full >= 4
+}
+
+fn test_help_text_line_of_79_columns_is_not_wrapped() -> bool {
+    var about: bytes = seq_new()
+    for i in 0..40 {
+        std::append_str(&mut about, "x ")
+    }
+    let text = to_str(about)
+    let s = flint::new_spec("p", &text, "")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    // 40 one-letter words and 39 spaces are 79 columns: one line.
+    line(&mut w, "x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -h, --help  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_breaks_after_column_80() -> bool {
+    var about: bytes = seq_new()
+    for i in 0..20 {
+        std::append_str(&mut about, "abc ")
+    }
+    std::append_str(&mut about, "z")
+    let text = to_str(about)
+    let s = flint::new_spec("p", &text, "")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    // Twenty "abc" words and their spaces are 79 columns; " z" would be 81.
+    line(&mut w, "abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc")
+    line(&mut w, "z")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -h, --help  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_word_longer_than_a_line_is_not_broken() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::flag(&mut s, "url", 0, "See https://example.org/a/very/long/path/that/does/not/fit/on/one/line/of/the/help/text/at/all for more")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --url   See")
+    line(&mut w, "              https://example.org/a/very/long/path/that/does/not/fit/on/one/line/of/the/help/text/at/all")
+    line(&mut w, "              for more")
+    line(&mut w, "  -h, --help  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_wide_entry_puts_help_on_the_next_line() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::flag(&mut s, "all", 'a', "Everything")
+    flint::option(&mut s, "maximum-line-length", 0, "COLUMNS", "Where to wrap")
+    flint::option(&mut s, "name-of-16-chars", 'x', "N", "Still on the line")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -a, --all                   Everything")
+    line(&mut w, "      --maximum-line-length <COLUMNS>")
+    line(&mut w, "                              Where to wrap")
+    line(&mut w, "  -x, --name-of-16-chars <N>  Still on the line")
+    line(&mut w, "  -h, --help                  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_usage_line_wraps() -> bool {
+    var s = flint::new_spec("archive", "", "")
+    flint::option_required(&mut s, "destination", 'd', "DIRECTORY", "")
+    flint::option_required(&mut s, "compression", 'c', "ALGORITHM", "")
+    flint::positional(&mut s, "first-input", "")
+    flint::positional(&mut s, "second-input", "")
+    flint::rest(&mut s, "more-inputs", "")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: archive [OPTIONS] --destination <DIRECTORY> --compression <ALGORITHM>")
+    line(&mut w, "        <first-input> <second-input> [more-inputs]...")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  <first-input>")
+    line(&mut w, "  <second-input>")
+    line(&mut w, "  [more-inputs]...")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -d, --destination <DIRECTORY>")
+    line(&mut w, "  -c, --compression <ALGORITHM>")
+    line(&mut w, "  -h, --help  Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_short_h_taken() -> bool {
+    var s = flint::new_spec("ls", "", "2")
+    flint::flag(&mut s, "human", 'h', "Readable sizes")
+    flint::command(&mut s, "tree", "")
+    flint::flag(&mut s, "verify", 'V', "Check")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    flint::render_help(&s, 0, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: ls [OPTIONS] <COMMAND>")
+    line(&mut w, "")
+    line(&mut w, "Commands:")
+    line(&mut w, "  tree")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -h, --human    Readable sizes")
+    line(&mut w, "      --help     Print help")
+    line(&mut w, "  -V, --version  Print version")
+    line(&mut w, "Usage: ls tree [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -V, --verify  Check")
+    line(&mut w, "      --help    Print help")
+    line(&mut w, "")
+    line(&mut w, "Global options:")
+    line(&mut w, "  -h, --human    Readable sizes")
+    line(&mut w, "      --version  Print version")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_counts_utf8_characters_as_one_column() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::option(&mut s, "name", 0, "NAME", "Prénom")
+    flint::option(&mut s, "town", 0, "VILLE", "Ville")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --name <NAME>   Prénom")
+    line(&mut w, "      --town <VILLE>  Ville")
+    line(&mut w, "  -h, --help          Print help")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_rest_required_and_global_required() -> bool {
+    var s = flint::new_spec("up", "", "")
+    flint::option_required(&mut s, "token", 0, "T", "Secret")
+    flint::command(&mut s, "push", "Send files")
+    flint::option_required(&mut s, "to", 0, "HOST", "")
+    flint::rest_required(&mut s, "file", "What to send")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    flint::render_help(&s, 0, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: up [OPTIONS] --token <T> <COMMAND>")
+    line(&mut w, "")
+    line(&mut w, "Commands:")
+    line(&mut w, "  push  Send files")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --token <T>  Secret")
+    line(&mut w, "  -h, --help       Print help")
+    line(&mut w, "Usage: up push [OPTIONS] --token <T> --to <HOST> <file>...")
+    line(&mut w, "")
+    line(&mut w, "Send files")
+    line(&mut w, "")
+    line(&mut w, "Arguments:")
+    line(&mut w, "  <file>...  What to send")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "      --to <HOST>")
+    line(&mut w, "  -h, --help       Print help")
+    line(&mut w, "")
+    line(&mut w, "Global options:")
+    line(&mut w, "      --token <T>  Secret")
+    return same_text(&got, &w)
+}
+
+fn test_help_text_default_is_kept_on_one_line() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::option_default(&mut s, "step", 's', "N", "1", "The distance between numbers; negative to count down")
+    flint::option_default(&mut s, "between", 0, "TEXT", " ", "Separator")
+    flint::option_default(&mut s, "suffix", 0, "TEXT", "", "Ending")
+    flint::option_default(&mut s, "mode", 0, "MODE", "fast", "")
+    var got: bytes = seq_new()
+    flint::render_help(&s, -1, &mut got)
+    var w: bytes = seq_new()
+    line(&mut w, "Usage: p [OPTIONS]")
+    line(&mut w, "")
+    line(&mut w, "Options:")
+    line(&mut w, "  -s, --step <N>        The distance between numbers; negative to count down")
+    line(&mut w, "                        [default: 1]")
+    line(&mut w, "      --between <TEXT>  Separator [default: \" \"]")
+    line(&mut w, "      --suffix <TEXT>   Ending [default: \"\"]")
+    line(&mut w, "      --mode <MODE>     [default: fast]")
+    line(&mut w, "  -h, --help            Print help")
+    return same_text(&got, &w)
+}
+
+fn test_empty_default_is_a_value() -> bool {
+    var s = flint::new_spec("p", "", "")
+    flint::option_default(&mut s, "suffix", 0, "TEXT", "", "Ending")
+    let m = matched(&s, "")
+    return value_is(&m, "suffix", "") && flint::values_len(&m, "suffix") == 1 && !flint::present(&m, "suffix")
+}
